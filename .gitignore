@@ -1,0 +1,5 @@
+# Wi-Fi credentials for the ESP32 backend: never commit
+.env
+# local runtime data
+ravenscope.db
+__pycache__/

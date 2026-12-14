@@ -5,6 +5,7 @@ Examples
     raven-scope                     # auto-detect WiFi, open dashboard
     raven-scope --simulate          # preview with the physics simulator
     raven-scope --backend ping      # universal gateway-jitter fallback
+    raven-scope --backend esp32     # CSI from an ESP32 on USB (see firmware/)
     raven-scope --calibrate 45      # longer baseline learning
     raven-scope --port 9000 --no-browser
 """
@@ -38,13 +39,22 @@ def main(argv=None) -> int:
         prog="raven-scope",
         description="Turn your laptop's WiFi into a live motion/presence radar.")
     p.add_argument("--backend", default="auto",
-                   choices=["auto", "linux", "macos", "windows", "ping", "simulate"],
+                   choices=["auto", "linux", "macos", "windows", "ping", "simulate",
+                            "esp32"],
                    help="capture backend (default: auto-detect)")
     p.add_argument("--simulate", action="store_true",
                    help="run the built-in physics simulator (no radio needed)")
     p.add_argument("--iface", default=None, help="WiFi interface name override")
     p.add_argument("--ping-host", default=None,
                    help="host for the ping fallback (default: gateway)")
+    p.add_argument("--esp32-port", default=None,
+                   help="esp32: serial device (default: first USB serial port)")
+    p.add_argument("--esp32-ssid", default=None,
+                   help="esp32: network to sense (default: the one in the env "
+                        "file, else the strongest in range)")
+    p.add_argument("--esp32-env", default=".env",
+                   help="esp32: file with ssid= and password= lines; with a "
+                        "password the board joins the network (default .env)")
     p.add_argument("--allow-sudo", action="store_true",
                    help="macOS: permit `sudo wdutil` for faster RSSI")
     p.add_argument("--interval", type=float, default=0.4,
@@ -66,7 +76,10 @@ def main(argv=None) -> int:
     try:
         backend = select_backend(kind=kind, iface=args.iface,
                                  allow_sudo=args.allow_sudo,
-                                 ping_host=args.ping_host)
+                                 ping_host=args.ping_host,
+                                 esp32_port=args.esp32_port,
+                                 esp32_ssid=args.esp32_ssid,
+                                 esp32_env=args.esp32_env)
     except RuntimeError as e:
         print(f"  ✗ {e}", file=sys.stderr)
         return 2

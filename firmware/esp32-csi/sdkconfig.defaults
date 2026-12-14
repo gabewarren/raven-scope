@@ -1,0 +1,5 @@
+# Channel State Information is off by default in ESP-IDF.
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+CONFIG_FREERTOS_HZ=1000
+# Keep the serial line for CSI data; the host ignores anything not "RS,".
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y

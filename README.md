@@ -82,6 +82,7 @@ python3 -m ravenscope --backend linux       # nmcli / iw       (best multi-AP)
 python3 -m ravenscope --backend windows      # netsh wlan       (good multi-AP)
 python3 -m ravenscope --backend macos        # CoreWLAN / airport / wdutil / system_profiler
 python3 -m ravenscope --backend ping         # universal fallback (gateway RTT jitter)
+python3 -m ravenscope --backend esp32        # CSI from an ESP32 on USB (see below)
 
 # Longer baseline calibration (default 30s)
 python3 -m ravenscope --calibrate 45
@@ -123,6 +124,37 @@ Every neighboring router or repeater is treated as a free radar illuminator: the
 ## Dashboard
 
 A single self-contained HTML page in an Apple-style frosted-glass idiom: translucent panels floating over an ambient aurora field, a live motion-energy waterfall, a circular "illuminator scope" showing each access point as a glowing blip with a radar sweep, per-AP signal sparkbars, a room-state panel, a left/center/right sector meter, an event log, a 24-hour occupancy heatmap, and capability chips showing which tiers are live vs locked. It consumes a live Server-Sent-Events stream, updates in real time with no polling, uses the system font stack (no web-font fetch), and respects `prefers-reduced-motion`.
+
+## ESP32 CSI backend (optional hardware)
+
+A laptop only reports RSSI: one number for the whole channel. An ESP32 plugged in over USB can report **Channel State Information** instead — the amplitude of each OFDM subcarrier, about 25 times a second. A moving body reshapes that frequency response well before it shifts the total power, so this is a much more sensitive motion and presence signal than laptop RSSI.
+
+What it changes, honestly: **better motion / presence / activity detection.** It does not, by itself, unlock breathing, heart rate, pose or imaging — nothing in RavenScope computes those yet. The dashboard shows the link as six sub-bands plus the total power; with this backend the left / center / right meter reflects parts of the spectrum, not direction.
+
+**Setup**
+
+1. Flash the firmware in `firmware/esp32-csi/` (a [PlatformIO](https://platformio.org/) project; works on a classic ESP32, which is 2.4 GHz only). This replaces whatever is on the board, so back it up first if you care about it:
+   ```bash
+   esptool --port /dev/cu.usbserial-XXXX --baud 115200 read-flash 0 0x400000 backup.bin
+   cd firmware/esp32-csi && pio run -t upload
+   ```
+2. Put your network name and password in a `.env` file in the directory you run RavenScope from (it is git-ignored):
+   ```
+   ssid=YourNetwork
+   password=YourPassword
+   ```
+3. Run it:
+   ```bash
+   python3 -m ravenscope --backend esp32
+   ```
+
+The board joins that network and pings the router; each reply is a frame whose CSI it reports. The password is sent to the board over the USB cable at startup and kept in its RAM only — it is never written to the board's flash. Use `--esp32-port` to pick the serial device and `--esp32-env` to point at a different credentials file.
+
+Without a password (`--esp32-ssid NAME` or no `.env`) the board only listens passively to an access point. That needs no credentials but is usually too sparse to be useful: 2.4 GHz beacons are normally sent with 802.11b modulation, which carries no CSI.
+
+On boards with an ILI9341 screen (the ESP32-2432S028 "Cheap Yellow Display") the firmware also draws a status screen: whether it is on Wi-Fi and which network, channel, signal strength and frame rate, a live bar graph of the subcarrier amplitudes, and a motion meter. That screen runs on the board alone, so it shows the board is alive even when RavenScope is not running. `firmware/esp32-csi/tools/gen_font.py` regenerates its fonts.
+
+The ESP32 senses the path between **itself** and the router, so place it where people cross that line — ideally across the room from the router, not beside it.
 
 ## Extending RavenScope
 
