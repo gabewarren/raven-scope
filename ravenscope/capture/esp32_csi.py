@@ -16,7 +16,13 @@ are usually sent with 802.11b modulation, which carries no CSI).
 The password is sent to the board over the USB cable each time RavenScope
 starts and is held in the board's RAM only: it is never written to its flash.
 
-To fit the existing pipeline (one dBm-like value per link), the 51 usable
+The firmware also measures motion itself: ten times a second it reports how
+much the spectrum's shape is changing, the same number its on-board display
+shows. That number is passed through as the room's motion energy, so the
+dashboard and the board always agree, and the dashboard reacts within a tick
+instead of after the several seconds the per-link DSP needs.
+
+To show the links on the dashboard (one dBm-like value per link), the 51 usable
 subcarriers are grouped into a few sub-bands and each sub-band is presented as
 its own link: its level relative to the frame's mean amplitude, which cancels
 the receiver's automatic gain, offset by the smoothed RSSI so the numbers sit
@@ -121,15 +127,21 @@ class Esp32CsiBackend(CaptureBackend):
     name = "esp32"
     description = "ESP32 CSI over USB serial"
     quantity = "csi"
-    # CSI is far finer than RSSI, so the RSSI defaults read any occupied room
-    # as ACTIVE. Two changes, set from a recorded still / sitting / walking
-    # session:
+    # Per-link DSP settings. They drive the per-sub-band bars, and the room
+    # energy too when the firmware is too old to report motion itself. CSI is
+    # far finer than RSSI, so the RSSI defaults read any occupied room as
+    # ACTIVE and trail real movement by seconds. Set from a recorded still /
+    # sitting / walking session:
     #  * a fast baseline (about 2 s instead of 20 s). When someone moves and
     #    then stops, the spectrum settles into a new shape; a slow baseline
     #    keeps reporting that offset as motion long after they are still.
-    #  * a fixed energy scale in dB, so sitting at a desk lands in STILL and
-    #    walking in MOTION instead of both saturating.
-    link_params = {"baseline_alpha": 0.2, "energy_scale": 3.0}
+    #  * a fixed energy scale in dB, so sitting and walking do not both
+    #    saturate.
+    #  * a short window (1.6 s instead of 6.4 s) and no despiking, which
+    #    otherwise swallows the onset of motion; each value is already a
+    #    median over the tick's frames.
+    link_params = {"baseline_alpha": 0.2, "energy_scale": 3.0,
+                   "motion_window": 4, "hampel_window": 0}
 
     def __init__(self, port: Optional[str] = None, ssid: Optional[str] = None,
                  password: Optional[str] = None,
@@ -148,6 +160,8 @@ class Esp32CsiBackend(CaptureBackend):
         self._ap_ssid = ""
         self._ap_channel = 0
         self._rssi_smooth: Optional[float] = None
+        self._motion: Optional[float] = None   # firmware's motion level, 0..1
+        self._motion_t = 0.0
         self.error = ""
 
     # ---- serial plumbing ----------------------------------------------
@@ -217,6 +231,12 @@ class Esp32CsiBackend(CaptureBackend):
                 if len(self._frames) > 400:     # nobody is reading: keep recent
                     del self._frames[:200]
             self._locked.set()
+        elif line.startswith("RS,MOTION,"):
+            try:
+                self._motion = int(line[10:]) / 100.0
+                self._motion_t = time.time()
+            except ValueError:
+                pass
         elif line.startswith("RS,LOCK,"):
             # RS,LOCK,<channel>,<rssi>,<bssid>,<ssid>  (ssid may contain commas)
             parts = line.split(",", 5)
@@ -270,6 +290,10 @@ class Esp32CsiBackend(CaptureBackend):
             self._rssi_smooth += 0.05 * (rssi - self._rssi_smooth)
 
         s = Sample(ts=time.time(), primary=_RSSI_KEY, unit="dB")
+        # Use the firmware's own motion level when it is fresh; older firmware
+        # sends none, and the engine then falls back to fusing the links.
+        if self._motion is not None and s.ts - self._motion_t < 1.0:
+            s.energy = self._motion
         label = self._ap_ssid or "ESP32"
         s.links[_RSSI_KEY] = rssi
         s.ssids[_RSSI_KEY] = f"{label} · total"

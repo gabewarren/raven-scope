@@ -100,7 +100,9 @@ class LinkProcessor:
         energy_scale: Optional[float] = None,
     ):
         self.stats = LinkStats(bssid=bssid, ssid=ssid)
-        self.hampel = Hampel(window=hampel_window)
+        # hampel_window=0 switches despiking off, for sources that are already
+        # outlier-free; the filter otherwise swallows the onset of real motion.
+        self.hampel = Hampel(window=hampel_window) if hampel_window else None
         self.baseline_alpha = baseline_alpha
         # Smallest noise floor ever trusted, in dB.
         self.min_floor = min_floor
@@ -119,7 +121,7 @@ class LinkProcessor:
         s.last_rssi = rssi
         s.samples += 1
 
-        clean = self.hampel.push(rssi)
+        clean = self.hampel.push(rssi) if self.hampel else rssi
 
         if not self._init:
             s.baseline = clean

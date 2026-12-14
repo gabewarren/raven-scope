@@ -20,6 +20,7 @@
 
 #include "font_large.h"
 #include "font_small.h"
+#include "motion.h"
 
 #define PIN_SCLK 14
 #define PIN_MOSI 13
@@ -385,8 +386,7 @@ static void display_task(void *arg)
     draw_text(&font_small, 10, METER_Y - 7, METER_X - 14, "motion", COL_DIM, COL_BG);
 
     float level[N_BARS] = {0};      /* drawn bar heights, 0..1 */
-    float slow[N_BARS] = {0};       /* ~1 s average of each subcarrier's share */
-    float peak = 1.0f, meter = 0.0f;
+    float peak = 1.0f;
     uint32_t seen_version = UINT32_MAX, last_count = 0, fps_count = 0;
     int fps = 0, tick = 0;
     bool had_frames = false;
@@ -416,40 +416,27 @@ static void display_task(void *arg)
 
         if (fresh && sensing) {
             uint8_t amp[N_BARS];
-            float mean = 0, top = 1;
+            float top = 1;
             for (int i = 0; i < N_BARS; i++) {
                 amp[i] = s_amp[s_bar_bin[i]];
-                mean += amp[i];
                 if (amp[i] > top) {
                     top = amp[i];
                 }
             }
-            mean = mean / N_BARS;
             peak += 0.15f * (top - peak);
-            float change = 0;
             for (int i = 0; i < N_BARS; i++) {
-                float share = mean > 0.5f ? amp[i] / mean : 0;
-                if (!had_frames) {
-                    slow[i] = share;
-                }
-                change += fabsf(share - slow[i]);
-                slow[i] += 0.1f * (share - slow[i]);
                 level[i] += 0.5f * (amp[i] / (peak * 1.1f) - level[i]);
             }
             had_frames = true;
-            /* Mean change in spectrum shape; ~0.03 at rest, 0.2+ when someone moves. */
-            float target = (change / N_BARS - 0.03f) / 0.22f;
-            target = target < 0 ? 0 : target > 1 ? 1 : target;
-            meter += (target > meter ? 0.6f : 0.15f) * (target - meter);
         } else if (!sensing) {
             had_frames = false;
-            meter = 0;
             for (int i = 0; i < N_BARS; i++) {
                 level[i] *= 0.7f;
             }
         }
         draw_spectrum(level);
-        draw_meter(meter);
+        /* The same number the dashboard shows: see motion.c. */
+        draw_meter(sensing ? motion_level() : 0);
 
         if (++tick % 10 == 0 || changed) {
             if (tick % 10 == 0) {

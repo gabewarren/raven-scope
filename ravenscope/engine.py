@@ -135,6 +135,8 @@ class SensingEngine:
 
         link_stats = {b: p.stats for b, p in self.procs.items()}
         fused, n_reliable = fuse_energy(link_stats)
+        if sample.energy is not None:
+            fused = min(1.0, max(0.0, sample.energy))
         sec_e = sector_energies(link_stats, self.order, sectors=3)
         sec_idx, sec_conf = dominant_sector(sec_e)
 

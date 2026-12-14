@@ -20,6 +20,9 @@
  *     RS,LOCK,<channel>,<rssi>,<bssid>,<ssid>   sensing this access point
  *     RS,CSI,<rssi>,<128 hex chars>             one frame: 64 subcarrier
  *                                               amplitudes, one byte each
+ *     RS,MOTION,<0-100>                         motion level, ten times a
+ *                                               second; the same number the
+ *                                               on-board display shows
  *     RS,INFO,<text>                            status message
  *
  *   host -> device
@@ -46,6 +49,7 @@
 #include "ping/ping_sock.h"
 
 #include "display.h"
+#include "motion.h"
 
 #define SUBCARRIERS 64
 #define CSI_BYTES (SUBCARRIERS * 2) /* int8 imaginary, int8 real per subcarrier */
@@ -106,6 +110,7 @@ static void csi_cb(void *ctx, wifi_csi_info_t *info)
     f.amp[1] = 0;
     xQueueSend(s_frames, &f, 0);
     display_push_frame(f.amp, f.rssi);
+    motion_push_frame(f.amp);
 }
 
 static void output_task(void *arg)
@@ -159,6 +164,7 @@ static void start_csi(void)
 static void stop_sensing(void)
 {
     s_locked = false;
+    motion_reset();
     if (s_ping) {
         esp_ping_stop(s_ping);
         esp_ping_delete_session(s_ping);
@@ -383,8 +389,9 @@ void app_main(void)
 
     s_frames = xQueueCreate(16, sizeof(frame_t));
     xTaskCreate(output_task, "csi_out", 4096, NULL, 5, NULL);
+    motion_start();
 
-    printf("RS,INFO,ravenscope-csi 2 ready\n");
+    printf("RS,INFO,ravenscope-csi 3 ready\n");
 
     bool need_lock = true;   /* passive mode wants a (re)scan */
     char line[256];

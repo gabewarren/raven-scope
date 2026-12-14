@@ -22,6 +22,10 @@ class Sample:
     ssids: Dict[str, str] = field(default_factory=dict)
     primary: Optional[str] = None      # the connected AP's bssid, if known
     unit: str = "dBm"                  # "dBm", "proxy", or "dB" (CSI levels)
+    # A backend whose hardware measures motion itself can report the room's
+    # motion energy (0..1) directly; the engine then uses it in place of its
+    # own fusion of the links.
+    energy: Optional[float] = None
 
     @property
     def n(self) -> int:
