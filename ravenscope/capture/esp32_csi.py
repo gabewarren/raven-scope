@@ -38,6 +38,10 @@ the receiver's automatic gain, offset by the smoothed RSSI so the numbers sit
 on a familiar scale. Those values are decibels, not calibrated power, so the
 unit is reported as "dB" rather than "dBm". The links are slices of one access
 point's spectrum, not separate access points, so they carry no direction.
+
+Several boards can feed one RavenScope: one on USB plus any number on the
+network that share the key. Each reports a short id, its links are named after
+it, and the room's motion energy is the highest any of them reports.
 Stdlib only: the serial port is driven with termios.
 """
 
@@ -52,7 +56,7 @@ import select
 import socket
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .base import CaptureBackend, Sample
 
@@ -72,12 +76,18 @@ _PORT_GLOBS = (
 # +2..+26.
 _USABLE_BINS = list(range(38, 64)) + list(range(2, 27))
 _N_BANDS = 6
-_RSSI_KEY = "csi-rssi"
+_USB = "usb"                     # source name of the board on the serial port
+_CHIP_NAMES = {"esp32": "ESP32", "esp32c6": "ESP32-C6"}
 
 _UDP_PORT = 8732                 # the board listens here for subscribe requests
 _KEY_BYTES = 16
 _HELLO_PERIOD = 1.0              # the board drops a subscriber after 5 s
 _SILENCE = 3.0                   # no data this long: look for the board again
+_BROADCAST_PERIOD = 5.0          # how often to look for boards not yet known
+_RESEND_PERIOD = 6.0             # USB: repeat the command if the board missed it
+_ID_GRACE = 2.0                  # wait this long for a board to say who it is
+_MIN_RATE = 8.0                  # frames/s below which a board's data is too
+                                 # sparse to trust (a healthy link gives ~24)
 DEFAULT_KEY_PATH = os.path.join("~", ".ravenscope", "esp32.key")
 
 
@@ -177,6 +187,43 @@ def find_port() -> Optional[str]:
     return None
 
 
+class _Board:
+    """One sensor board and what it has sent, however it is reached."""
+
+    def __init__(self, source: str):
+        self.source = source             # _USB, or the board's network address
+        self.ident = ""                  # short id the board reports
+        self.chip = ""
+        self.mode = ""                   # "join" or "passive"; "" = old firmware
+        self.frames: List[Tuple[int, List[float]]] = []   # (rssi, band levels)
+        self.first_frame_t = 0.0
+        self.last_heard = 0.0            # time.monotonic()
+        self.locked = False
+        self.motion: Optional[float] = None    # the board's motion level, 0..1
+        self.motion_t = 0.0
+        self.ap_ssid = ""
+        self.ap_channel = 0
+        self.ap_seen: List[str] = []     # [channel, access point address]
+        self.rssi_smooth: Optional[float] = None
+        self.rate = 0.0                  # frames per second, smoothed
+
+    @property
+    def key(self) -> str:
+        """Stable across a move from USB to Wi-Fi once the board has an id."""
+        return self.ident or (self.source if self.source == _USB
+                              else "net-" + self.source)
+
+    @property
+    def name(self) -> str:
+        if not self.ident:
+            return self.ap_ssid or "ESP32"
+        return f"{_CHIP_NAMES.get(self.chip, self.chip or 'ESP32')} {self.ident}"
+
+    @property
+    def link(self) -> str:
+        return "on USB" if self.source == _USB else "over Wi-Fi"
+
+
 class Esp32CsiBackend(CaptureBackend):
     name = "esp32"
     description = "ESP32 CSI"
@@ -202,10 +249,10 @@ class Esp32CsiBackend(CaptureBackend):
                  lock_timeout: Optional[float] = None,
                  wifi: Optional[str] = None, save: bool = False,
                  key_path: Optional[str] = None):
-        """`wifi`: None tries USB first and the network second; a string means
-        the network only, either "" to find the board by broadcast or its
-        address. `save`: over USB, also store the network on the board so that
-        it can run untethered afterwards."""
+        """`wifi`: None uses a board on USB and any boards on the network
+        together; a string means the network only, either "" to find boards by
+        broadcast or one board's address. `save`: also store the network on the
+        USB board so that it can run untethered afterwards."""
         self.port = port
         self.ssid = ssid
         self.password = password if ssid else None
@@ -213,28 +260,95 @@ class Esp32CsiBackend(CaptureBackend):
         self.save = save
         self.key_path = key_path or DEFAULT_KEY_PATH
         self.saved = False            # True once the board confirmed a save
-        self.over_wifi = False
         # Joining means associating and waiting for DHCP: allow more time.
         self.lock_timeout = lock_timeout or (30.0 if self.password else 12.0)
         self._fd: Optional[int] = None
         self._sock: Optional[socket.socket] = None
         self._key: Optional[bytes] = None
-        self._board: Optional[str] = None     # the board's address, once heard
         self._counter = 0
-        self._saved_evt = threading.Event()
-        self._forgot_evt = threading.Event()
-        self._thread: Optional[threading.Thread] = None
+        self._threads: List[threading.Thread] = []
         self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._frames: List[Tuple[int, List[float]]] = []  # (rssi, band levels)
-        self._locked = threading.Event()
-        self._ap_ssid = ""
-        self._ap_seen: List[str] = []          # [channel, bssid] last reported
-        self._ap_channel = 0
-        self._rssi_smooth: Optional[float] = None
-        self._motion: Optional[float] = None   # firmware's motion level, 0..1
-        self._motion_t = 0.0
+        self._boards: Dict[str, _Board] = {}       # by source
+        self._locked = threading.Event()           # some board is sensing
+        self._saved_evt = threading.Event()
+        self._forgot_evt = threading.Event()
+        self._last_read = 0.0
         self.error = ""
+
+    # ---- what the boards send -----------------------------------------
+    def _board(self, source: str) -> _Board:
+        with self._lock:
+            board = self._boards.get(source)
+            if board is None:
+                board = self._boards[source] = _Board(source)
+            return board
+
+    def _handle_line(self, source: str, line: str) -> None:
+        board = self._board(source)
+        board.last_heard = time.monotonic()
+        if line.startswith("RS,CSI,"):
+            parts = line.split(",")
+            if len(parts) != 4 or len(parts[3]) != 128:
+                return
+            try:
+                rssi = int(parts[2])
+                levels = _band_levels(bytes.fromhex(parts[3]))
+            except ValueError:
+                return
+            if levels is None:
+                return
+            with self._lock:
+                if not board.frames and not board.first_frame_t:
+                    board.first_frame_t = time.time()
+                board.frames.append((rssi, levels))
+                if len(board.frames) > 400:     # nobody is reading: keep recent
+                    del board.frames[:200]
+        elif line.startswith("RS,MOTION,"):
+            try:
+                board.motion = int(line[10:]) / 100.0
+                board.motion_t = time.time()
+            except ValueError:
+                pass
+        elif line.startswith("RS,LOCK,"):
+            # RS,LOCK,<channel>,<rssi>,<bssid>,<ssid>  (ssid may contain commas)
+            parts = line.split(",", 5)
+            if len(parts) == 6:
+                try:
+                    board.ap_channel = int(parts[2])
+                except ValueError:
+                    board.ap_channel = 0
+                # Over Wi-Fi the board repeats its lock every second. Only a
+                # different access point makes the frames in hand stale.
+                seen = [parts[2], parts[4]]          # channel, access point address
+                changed = parts[5] != board.ap_ssid or seen != board.ap_seen
+                board.ap_seen = seen
+                board.ap_ssid = parts[5]
+                if changed:
+                    with self._lock:
+                        board.frames.clear()
+                # A board left to itself locks passively onto the strongest
+                # access point. When we asked it to join, that is not yet the
+                # lock we are waiting for: the command has not landed.
+                wanted = True
+                if source == _USB and self.password:
+                    wanted = (board.mode == "join" or
+                              (not board.mode and board.ap_ssid == self.ssid))
+                board.locked = wanted
+                if wanted:
+                    self._locked.set()
+        elif line.startswith("RS,ID,"):
+            parts = line.split(",")
+            if len(parts) >= 3 and parts[2]:
+                board.ident = parts[2]
+                board.chip = parts[3] if len(parts) > 3 else ""
+                board.mode = parts[4] if len(parts) > 4 else ""
+        elif line == "RS,INFO,network saved":
+            self._saved_evt.set()
+        elif line == "RS,INFO,network forgotten":
+            self._forgot_evt.set()
+        elif line.startswith("RS,INFO,"):
+            self.error = line[8:]
 
     # ---- serial plumbing ----------------------------------------------
     def _open(self) -> bool:
@@ -267,7 +381,12 @@ class Esp32CsiBackend(CaptureBackend):
             except OSError:
                 pass
 
-    def _reader(self) -> None:
+    def _start(self, target) -> None:
+        thread = threading.Thread(target=target, daemon=True)
+        self._threads.append(thread)
+        thread.start()
+
+    def _usb_reader(self) -> None:
         buf = b""
         while not self._stop.is_set():
             try:
@@ -275,68 +394,22 @@ class Esp32CsiBackend(CaptureBackend):
                 if not ready:
                     continue
                 chunk = os.read(self._fd, 8192)
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 return  # unplugged or closed
             if not chunk:
                 continue
             buf += chunk
             *lines, buf = buf.split(b"\n")
             for raw in lines:
-                self._handle_line(raw.decode("ascii", "replace").strip())
+                line = raw.decode("ascii", "replace").strip()
+                if line.startswith("RS,"):
+                    self._handle_line(_USB, line)
             if len(buf) > 4096:   # not our firmware: never a newline
                 buf = b""
 
-    def _handle_line(self, line: str) -> None:
-        if line.startswith("RS,CSI,"):
-            parts = line.split(",")
-            if len(parts) != 4 or len(parts[3]) != 128:
-                return
-            try:
-                rssi = int(parts[2])
-                levels = _band_levels(bytes.fromhex(parts[3]))
-            except ValueError:
-                return
-            if levels is None:
-                return
-            with self._lock:
-                self._frames.append((rssi, levels))
-                if len(self._frames) > 400:     # nobody is reading: keep recent
-                    del self._frames[:200]
-            self._locked.set()
-        elif line.startswith("RS,MOTION,"):
-            try:
-                self._motion = int(line[10:]) / 100.0
-                self._motion_t = time.time()
-            except ValueError:
-                pass
-        elif line.startswith("RS,LOCK,"):
-            # RS,LOCK,<channel>,<rssi>,<bssid>,<ssid>  (ssid may contain commas)
-            parts = line.split(",", 5)
-            if len(parts) == 6:
-                try:
-                    self._ap_channel = int(parts[2])
-                except ValueError:
-                    self._ap_channel = 0
-                # Over Wi-Fi the board repeats its lock every second. Only a
-                # different access point makes the frames in hand stale.
-                seen = [parts[2], parts[4]]          # channel, access point address
-                changed = parts[5] != self._ap_ssid or seen != self._ap_seen
-                self._ap_seen = seen
-                self._ap_ssid = parts[5]
-                if changed:
-                    with self._lock:
-                        self._frames.clear()
-                self._locked.set()
-        elif line == "RS,INFO,network saved":
-            self._saved_evt.set()
-        elif line == "RS,INFO,network forgotten":
-            self._forgot_evt.set()
-        elif line.startswith("RS,INFO,"):
-            self.error = line[8:]
-
     # ---- network plumbing ---------------------------------------------
     def _hello(self, target: str) -> bytes:
-        """A subscribe request the board will accept from this machine only:
+        """A subscribe request a board will accept from this machine only:
         the MAC covers a rising counter and our own address."""
         self._counter = max(self._counter + 1, int(time.time() * 1000))
         text = f"{self._counter}|{_local_ip_towards(target)}".encode("ascii")
@@ -346,16 +419,18 @@ class Esp32CsiBackend(CaptureBackend):
     def _net_reader(self) -> None:
         sock = self._sock
         next_hello = 0.0
-        last_heard = 0.0
+        next_search = 0.0
         while not self._stop.is_set():
             now = time.monotonic()
             if now >= next_hello:
                 next_hello = now + _HELLO_PERIOD
-                targets = []
-                if self._board:
-                    targets.append(self._board)
-                if not self._board or now - last_heard > _SILENCE:
-                    # Not found yet, or gone quiet (rebooted, new address).
+                with self._lock:
+                    known = [b for b in self._boards.values() if b.source != _USB]
+                targets = [b.source for b in known if now - b.last_heard <= _SILENCE]
+                # Look for boards not heard from: none yet, one gone quiet
+                # (rebooted, new address), or newly powered up.
+                if len(targets) < len(known) or not known or now >= next_search:
+                    next_search = now + _BROADCAST_PERIOD
                     targets.append(self.wifi or "255.255.255.255")
                 for target in dict.fromkeys(targets):
                     try:
@@ -369,92 +444,12 @@ class Esp32CsiBackend(CaptureBackend):
                 continue
             except OSError:
                 return  # closed
-            lines = [l.strip() for l in data.decode("ascii", "replace").split("\n")]
-            lines = [l for l in lines if l.startswith("RS,")]
-            if not lines:
-                continue
-            if self._board != addr[0]:
-                if self._board and now - last_heard <= _SILENCE:
-                    continue      # the board we know is still talking
-                self._board = addr[0]
-            last_heard = now
-            for line in lines:
-                self._handle_line(line)
+            for raw in data.decode("ascii", "replace").split("\n"):
+                line = raw.strip()
+                if line.startswith("RS,"):
+                    self._handle_line(addr[0], line)
 
-    # ---- backend protocol ---------------------------------------------
-    def available(self) -> bool:
-        if self.wifi is not None:
-            return self._available_wifi()
-        if self._available_usb():
-            return True
-        if self.save or load_key(self.key_path) is None:
-            return False
-        # Nothing usable on USB, but a board was set up for untethered use.
-        usb_error = self.error
-        self._reset()
-        if self._available_wifi():
-            return True
-        self.error = f"{usb_error}; over Wi-Fi: {self.error}"
-        return False
-
-    def _reset(self) -> None:
-        self.close()
-        self._stop = threading.Event()
-        self._locked = threading.Event()
-        self.error = ""
-
-    def _describe(self) -> None:
-        self.error = ""
-        where = self._ap_ssid or "access point"
-        chan = f" ch {self._ap_channel}" if self._ap_channel else ""
-        link = "over Wi-Fi" if self.over_wifi else "on USB"
-        self.description = (f"ESP32 CSI {link} — {where}{chan}, "
-                            f"{len(_USABLE_BINS)} subcarriers")
-
-    def _available_usb(self) -> bool:
-        if self.save and not self.password:
-            self.error = "saving the network on the board needs its name and password"
-            return False
-        if not self._open():
-            return False
-        self._thread = threading.Thread(target=self._reader, daemon=True)
-        self._thread.start()
-        new_key = os.urandom(_KEY_BYTES) if self.save else None
-        if self.password:
-            # Join the network. Hex keeps commas and spaces in either field safe.
-            fields = [self.ssid.encode("utf-8").hex(),
-                      self.password.encode("utf-8").hex()]
-            if new_key:
-                self._send("P," + ",".join(fields + [new_key.hex()]))
-            else:
-                self._send("J," + ",".join(fields))
-        else:
-            # Listen to a specific network, or to whatever it is locked onto.
-            self._send(f"T,{self.ssid}" if self.ssid else "?")
-        if not self._locked.wait(self.lock_timeout):
-            if not self.error:
-                self.error = (f"no RavenScope CSI firmware answered on "
-                              f"{self.port} (see firmware/esp32-csi)")
-            self.close()
-            return False
-        if new_key:
-            # Keep the key only once the board confirms it stored the same one.
-            if not self._saved_evt.wait(3.0):
-                self.error = ("the board did not confirm saving the network "
-                              "(firmware too old? reflash firmware/esp32-csi)")
-                self.close()
-                return False
-            save_key(self.key_path, new_key)
-            self.saved = True
-        self._describe()
-        return True
-
-    def _available_wifi(self) -> bool:
-        self._key = load_key(self.key_path)
-        if self._key is None:
-            self.error = (f"no board key at {self.key_path}: connect the board "
-                          f"by USB once and run with --esp32-save")
-            return False
+    def _start_net(self) -> bool:
         if self.wifi:
             try:
                 self.wifi = socket.gethostbyname(self.wifi)
@@ -470,26 +465,175 @@ class Esp32CsiBackend(CaptureBackend):
             self.error = f"cannot open a network socket: {e}"
             return False
         self._sock = sock
-        self.over_wifi = True
-        self._thread = threading.Thread(target=self._net_reader, daemon=True)
-        self._thread.start()
-        if not self._locked.wait(min(self.lock_timeout, 12.0)):
-            if not self.error:
-                self.error = ("no board answered on the network (is it powered, "
-                              "and on the same network as this computer?)")
-            self.close()
-            self.over_wifi = False
-            return False
-        self._describe()
+        self._start(self._net_reader)
         return True
 
+    # ---- backend protocol ---------------------------------------------
+    def _usb_command(self, new_key: Optional[bytes]) -> str:
+        if self.password:
+            # Join the network. Hex keeps commas and spaces in either field safe.
+            fields = [self.ssid.encode("utf-8").hex(),
+                      self.password.encode("utf-8").hex()]
+            if new_key:
+                return "P," + ",".join(fields + [new_key.hex()])
+            return "J," + ",".join(fields)
+        # Listen to a specific network, or to whatever it is locked onto.
+        return f"T,{self.ssid}" if self.ssid else "?"
+
+    def available(self) -> bool:
+        self._key = load_key(self.key_path)
+        if self.wifi is not None and self._key is None:
+            self.error = (f"no board key at {self.key_path}: connect a board "
+                          f"by USB once and run with --esp32-save")
+            return False
+        if self.save and not self.password:
+            self.error = "saving the network on the board needs its name and password"
+            return False
+
+        usb = self.wifi is None and self._open()
+        usb_error = "" if usb else self.error
+        if self.save and not usb:
+            return False
+        command = None
+        new_key = None
+        if usb:
+            self._start(self._usb_reader)
+            if self.save:
+                # Every board shares one key, so a second board must not
+                # replace the one the first is already using.
+                new_key = self._key or os.urandom(_KEY_BYTES)
+            command = self._usb_command(new_key)
+            self._send(command)
+        # The network is used whenever a key says a board was set up for it.
+        net = self._key is not None and self._start_net()
+        if not usb and not net:
+            self.error = self.error or usb_error
+            return False
+
+        # Wait for the first board, and for the USB board in any case: it has a
+        # command to act on, and a network board may well answer before it.
+        timeout = self.lock_timeout if usb else min(self.lock_timeout, 12.0)
+        start = time.monotonic()
+        sent = start
+        while time.monotonic() - start < timeout:
+            with self._lock:
+                usb_board = self._boards.get(_USB)
+            if self._locked.is_set() and (not usb or (usb_board and usb_board.locked)):
+                break
+            # The board may have been starting up when the command went out.
+            # Firmware that reports its mode ignores a repeat while it joins;
+            # older firmware starts the join over, so give that one time.
+            period = 2.0 if usb_board and usb_board.mode else _RESEND_PERIOD
+            if command and time.monotonic() - sent > period:
+                self._send(command)
+                sent = time.monotonic()
+            time.sleep(0.25)
+        if not self._locked.is_set():
+            if not self.error:
+                parts = []
+                if self.wifi is None:
+                    parts.append(usb_error or f"no RavenScope CSI firmware answered "
+                                 f"on {self.port} (see firmware/esp32-csi)")
+                if net:
+                    parts.append("no board answered on the network (is it powered, "
+                                 "and on the same network as this computer?)")
+                self.error = "; ".join(parts)
+            self.close()
+            return False
+        if self.save:
+            # Keep the key only once the board confirms it stored the same one.
+            if not self._saved_evt.wait(3.0):
+                self.error = ("the board did not confirm saving the network "
+                              "(firmware too old? reflash firmware/esp32-csi)")
+                self.close()
+                return False
+            save_key(self.key_path, new_key)
+            self.saved = True
+        if net:
+            # Give the other boards a moment to answer the first search.
+            time.sleep(max(0.0, 2.0 - (time.monotonic() - start)))
+        self.error = ""
+        self.description = self._describe()
+        return True
+
+    def _active(self) -> List[_Board]:
+        """Boards to report, in a stable order. A board reachable both ways
+        counts once, on USB."""
+        now = time.monotonic()
+        with self._lock:
+            boards = sorted(self._boards.values(), key=lambda b: b.key)
+        on_usb = {b.ident for b in boards if b.source == _USB and b.ident
+                  and now - b.last_heard <= _SILENCE}
+        return [b for b in boards if b.locked
+                and not (b.source != _USB and b.ident in on_usb)]
+
+    def _describe(self) -> str:
+        boards = self._active()
+        first = boards[0]
+        where = first.ap_ssid or "access point"
+        chan = f" ch {first.ap_channel}" if first.ap_channel else ""
+        tail = f"{where}{chan}, {len(_USABLE_BINS)} subcarriers"
+        if len(boards) == 1:
+            return f"ESP32 CSI {first.link} — {tail}"
+        names = ", ".join(f"{b.name} {b.link}" for b in boards)
+        return f"ESP32 CSI, {len(boards)} sensors ({names}) — {tail}"
+
+    def read(self) -> Optional[Sample]:
+        boards = self._active()
+        now = time.time()
+        elapsed = min(5.0, max(0.05, now - self._last_read)) if self._last_read else 0.4
+        self._last_read = now
+        taken = []
+        for board in boards:
+            with self._lock:
+                frames, board.frames = board.frames, []
+            board.rate += 0.3 * (len(frames) / elapsed - board.rate)
+            taken.append((board, frames))
+        # A board on a weak link delivers frames in fits and starts, and its
+        # motion level then jumps for no reason. Leave it out while a healthy
+        # board is reporting; alone, it is still better than nothing.
+        if any(b.rate >= _MIN_RATE for b, _ in taken):
+            taken = [(b, f) for b, f in taken if b.rate >= _MIN_RATE]
+        s = Sample(ts=now, unit="dB")
+        energies = []
+        for board, frames in taken:
+            if not frames:
+                continue
+            if not board.ident and now - board.first_frame_t < _ID_GRACE:
+                continue    # its id names its links: wait for it
+            rssi = sum(f[0] for f in frames) / len(frames)
+            if board.rssi_smooth is None:
+                board.rssi_smooth = rssi
+            else:
+                board.rssi_smooth += 0.05 * (rssi - board.rssi_smooth)
+            total = f"csi-{board.key}-rssi"
+            if not s.primary:
+                s.primary = total
+            s.links[total] = rssi
+            s.ssids[total] = f"{board.name} · total"
+            for b in range(_N_BANDS):
+                key = f"csi-{board.key}-band-{b + 1}"
+                # Median across the tick's frames shrugs off the odd outlier frame.
+                s.links[key] = board.rssi_smooth + _median([f[1][b] for f in frames])
+                s.ssids[key] = f"{board.name} · band {b + 1}"
+            # The board's own motion level when it is fresh; older firmware
+            # sends none.
+            if board.motion is not None and now - board.motion_t < 1.0:
+                energies.append(board.motion)
+        if not s.links:
+            return None
+        # With every board reporting motion, the room is as active as the
+        # busiest sensor. Otherwise the engine falls back to fusing the links.
+        if energies and len(energies) * (_N_BANDS + 1) == len(s.links):
+            s.energy = max(energies)
+        return s
+
     def forget(self) -> bool:
-        """Erase the saved network and key from a board on USB, and delete the
-        local copy of the key."""
+        """Erase the saved network and key from the board on USB. The key file
+        here stays: other boards may still be using it."""
         if not self._open():
             return False
-        self._thread = threading.Thread(target=self._reader, daemon=True)
-        self._thread.start()
+        self._start(self._usb_reader)
         done = False
         for _ in range(3):           # the board may still be starting up
             self._send("F")
@@ -499,38 +643,7 @@ class Esp32CsiBackend(CaptureBackend):
         self.close()
         if not done:
             self.error = f"the board on {self.port} did not confirm"
-            return False
-        try:
-            os.remove(os.path.expanduser(self.key_path))
-        except OSError:
-            pass
-        return True
-
-    def read(self) -> Optional[Sample]:
-        with self._lock:
-            frames, self._frames = self._frames, []
-        if not frames:
-            return None
-        rssi = sum(f[0] for f in frames) / len(frames)
-        if self._rssi_smooth is None:
-            self._rssi_smooth = rssi
-        else:
-            self._rssi_smooth += 0.05 * (rssi - self._rssi_smooth)
-
-        s = Sample(ts=time.time(), primary=_RSSI_KEY, unit="dB")
-        # Use the firmware's own motion level when it is fresh; older firmware
-        # sends none, and the engine then falls back to fusing the links.
-        if self._motion is not None and s.ts - self._motion_t < 1.0:
-            s.energy = self._motion
-        label = self._ap_ssid or "ESP32"
-        s.links[_RSSI_KEY] = rssi
-        s.ssids[_RSSI_KEY] = f"{label} · total"
-        for b in range(_N_BANDS):
-            key = f"csi-band-{b + 1}"
-            # Median across the tick's frames shrugs off the odd outlier frame.
-            s.links[key] = self._rssi_smooth + _median([f[1][b] for f in frames])
-            s.ssids[key] = f"{label} · band {b + 1}"
-        return s
+        return done
 
     def close(self) -> None:
         self._stop.set()
@@ -543,5 +656,6 @@ class Esp32CsiBackend(CaptureBackend):
         sock, self._sock = self._sock, None
         if sock is not None:
             sock.close()
-        if self._thread and self._thread is not threading.current_thread():
-            self._thread.join(timeout=1.0)
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=1.0)

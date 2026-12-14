@@ -26,6 +26,9 @@
  *     RS,LOCK,<channel>,<rssi>,<bssid>,<ssid>   sensing this access point
  *     RS,CSI,<rssi>,<128 hex chars>             one frame: 64 subcarrier
  *                                               amplitudes, one byte each
+ *     RS,ID,<4 hex>,<chip>,<join|passive>       which board this is and how it
+ *                                               is sensing; sent just before
+ *                                               every RS,LOCK
  *     RS,MOTION,<0-100>                         motion level, ten times a
  *                                               second; the same number the
  *                                               on-board display shows
@@ -55,8 +58,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "driver/uart.h"
 #include "esp_event.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -71,11 +74,20 @@
 #include "ping/ping_sock.h"
 #include "psa/crypto.h"
 
+#include "board.h"
+#include "console.h"
 #include "display.h"
 #include "emit.h"
 #include "motion.h"
 
 #define SUBCARRIERS 64
+/* Records are reported to the host as bins 0..31 then -32..-1, which is how
+ * the classic ESP32 delivers them. Wi-Fi 6 chips deliver -32..+31 instead. */
+#if CONFIG_SOC_WIFI_HE_SUPPORT
+#define CSI_FIRST_BIN 32
+#else
+#define CSI_FIRST_BIN 0
+#endif
 #define CSI_BYTES (SUBCARRIERS * 2) /* int8 imaginary, int8 real per subcarrier */
 #define MIN_FRAME_GAP_US 25000      /* cap output at 40 frames/s: fits 115200 baud */
 #define PING_PERIOD_MS 40           /* joined mode: 25 pings per second */
@@ -154,13 +166,16 @@ static void csi_cb(void *ctx, wifi_csi_info_t *info)
     frame_t f;
     f.rssi = info->rx_ctrl.rssi;
     for (int i = 0; i < SUBCARRIERS; i++) {
-        float im = info->buf[2 * i];
-        float re = info->buf[2 * i + 1];
+        int src = (i + CSI_FIRST_BIN) % SUBCARRIERS;
+        float im = info->buf[2 * src];
+        float re = info->buf[2 * src + 1];
         f.amp[i] = (uint8_t)lroundf(sqrtf(im * im + re * re)); /* max 181 */
     }
-    /* The ESP32 reports the first four CSI bytes as unreliable. */
+#if !CONFIG_SOC_WIFI_HE_SUPPORT
+    /* The classic ESP32 reports the first four CSI bytes as unreliable. */
     f.amp[0] = 0;
     f.amp[1] = 0;
+#endif
     xQueueSend(s_frames, &f, 0);
     display_push_frame(f.amp, f.rssi);
     motion_push_frame(f.amp);
@@ -192,17 +207,32 @@ static void report_lock(void)
         return;
     }
     char line[96];
-    int n = snprintf(line, sizeof(line),
-                     "RS,LOCK,%d,%d,%02x:%02x:%02x:%02x:%02x:%02x,%s\n", s_channel,
-                     s_lock_rssi, s_bssid[0], s_bssid[1], s_bssid[2], s_bssid[3],
-                     s_bssid[4], s_bssid[5], s_ssid);
+    /* First who this is and how it is sensing, so a host can tell several
+     * boards apart and tell a join it asked for from a passive lock. */
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    int n = snprintf(line, sizeof(line), "RS,ID,%02x%02x,%s,%s\n", mac[4], mac[5],
+                     BOARD_NAME, s_mode == MODE_JOIN ? "join" : "passive");
+    emit_line(line, (size_t)n);
+    n = snprintf(line, sizeof(line),
+                 "RS,LOCK,%d,%d,%02x:%02x:%02x:%02x:%02x:%02x,%s\n", s_channel,
+                 s_lock_rssi, s_bssid[0], s_bssid[1], s_bssid[2], s_bssid[3],
+                 s_bssid[4], s_bssid[5], s_ssid);
     emit_line(line, (size_t)n);
 }
 
 static void start_csi(void)
 {
-    /* Legacy long training field only: every OFDM frame carries it, so each
-     * CSI record has the same 64-subcarrier layout whatever the data rate. */
+    /* Legacy long training field only, so each CSI record has the same
+     * 64-subcarrier layout whatever the data rate. */
+#if CONFIG_SOC_WIFI_HE_SUPPORT
+    /* Wi-Fi 6 chips report it only for 802.11g frames, which is why the
+     * station is limited to 802.11g in app_main(). */
+    wifi_csi_config_t csi = {
+        .enable = 1,
+        .acquire_csi_legacy = 1,
+    };
+#else
     wifi_csi_config_t csi = {
         .lltf_en = true,
         .htltf_en = false,
@@ -211,6 +241,7 @@ static void start_csi(void)
         .channel_filter_en = false,
         .manu_scale = false,
     };
+#endif
     esp_wifi_set_csi_config(&csi);
     esp_wifi_set_csi_rx_cb(csi_cb, NULL);
     esp_wifi_set_csi(true);
@@ -553,7 +584,8 @@ static command_t handle_command(char *line)
             printf("RS,INFO,bad join command\n");
             return CMD_NONE;
         }
-        bool already_on = s_mode == MODE_JOIN && s_locked &&
+        /* Joined, or still joining: a repeated command must not start over. */
+        bool already_on = s_mode == MODE_JOIN &&
                           strcmp(ssid, s_target_ssid) == 0 &&
                           strcmp(password, s_password) == 0;
         strlcpy(s_target_ssid, ssid, sizeof(s_target_ssid));
@@ -566,7 +598,9 @@ static command_t handle_command(char *line)
             printf("RS,INFO,network saved\n");
         }
         if (already_on) {
-            report_lock();   /* nothing to redo */
+            if (s_locked) {
+                report_lock();   /* nothing to redo */
+            }
             return CMD_NONE;
         }
         return CMD_JOIN;
@@ -607,12 +641,16 @@ void app_main(void)
      * slowest rate left is 6 Mbit/s OFDM, which costs some range. */
     esp_wifi_config_11b_rate(WIFI_IF_STA, true);
     ESP_ERROR_CHECK(esp_wifi_start());
+#if CONFIG_SOC_WIFI_HE_SUPPORT
+    /* See start_csi(): only 802.11g frames yield the legacy training field. */
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
+#endif
     /* 20 MHz keeps every CSI record at 64 subcarriers; no power save so the
      * radio is always listening. */
     esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
-    uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0);
+    console_start();
 
     s_net_lock = xSemaphoreCreateMutex();
     s_frames = xQueueCreate(16, sizeof(frame_t));
@@ -649,7 +687,7 @@ void app_main(void)
         }
 
         uint8_t ch;
-        while (uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(100)) == 1) {
+        while (console_read_byte(&ch, 100)) {
             if (ch != '\n' && ch != '\r') {
                 if (line_len < sizeof(line) - 1) {
                     line[line_len++] = (char)ch;

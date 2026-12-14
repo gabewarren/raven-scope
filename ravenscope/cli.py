@@ -62,12 +62,12 @@ def main(argv=None) -> int:
                         "source, with no USB connection to this computer")
     p.add_argument("--esp32-wifi", nargs="?", const="", default=None,
                    metavar="ADDRESS",
-                   help="esp32: reach a board set up with --esp32-save over "
-                        "the network even if one is on USB; ADDRESS skips "
-                        "discovery")
+                   help="esp32: use only boards on the network (set up with "
+                        "--esp32-save), ignoring USB; ADDRESS names one board "
+                        "instead of searching")
     p.add_argument("--esp32-forget", action="store_true",
-                   help="esp32: over USB, erase the saved network from the "
-                        "board, delete its key here, and exit")
+                   help="esp32: over USB, erase the saved network and key "
+                        "from the board, and exit")
     p.add_argument("--esp32-key", default=DEFAULT_KEY_PATH,
                    help=f"esp32: file holding the key shared with the board "
                         f"(default {DEFAULT_KEY_PATH})")
@@ -94,7 +94,7 @@ def main(argv=None) -> int:
             print(f"  ✗ could not erase the saved network: {b.error}",
                   file=sys.stderr)
             return 2
-        print("  saved network erased from the board; key deleted")
+        print("  saved network erased from the board")
         return 0
 
     print(_BANNER)

@@ -1,0 +1,5 @@
+# Waveshare ESP32-C6-LCD-1.47: the host is on the chip's own USB port.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+# The Wi-Fi 6 libraries push the app past the default 1 MB partition.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y

@@ -1,6 +1,5 @@
-/* Status screen for boards with an ILI9341 display, such as the ESP32-2432S028
- * "Cheap Yellow Display". Harmless on a bare ESP32: with no panel attached the
- * drawing simply goes nowhere. */
+/* Status screen for the boards in board.h. Harmless without a panel: with
+ * none attached the drawing simply goes nowhere. */
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

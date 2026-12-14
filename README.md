@@ -133,7 +133,7 @@ What it changes, honestly: **better motion / presence / activity detection.** It
 
 **Setup**
 
-1. Flash the firmware in `firmware/esp32-csi/` (a [PlatformIO](https://platformio.org/) project; works on a classic ESP32, which is 2.4 GHz only). This replaces whatever is on the board, so back it up first if you care about it:
+1. Flash the firmware in `firmware/esp32-csi/` (a [PlatformIO](https://platformio.org/) project). It supports a classic ESP32 (the default build) and the Waveshare ESP32-C6-LCD-1.47 (`pio run -e esp32c6-lcd147 -t upload`); both sense on 2.4 GHz. Other boards need a branch in `src/board.h`. This replaces whatever is on the board, so back it up first if you care about it:
    ```bash
    esptool --port /dev/cu.usbserial-XXXX --baud 115200 read-flash 0 0x400000 backup.bin
    cd firmware/esp32-csi && pio run -t upload
@@ -158,13 +158,15 @@ python3 -m ravenscope --backend esp32 --esp32-save
 
 After that the board joins the network by itself whenever it has power — a wall charger or a power bank will do — and `python3 -m ravenscope --backend esp32` finds it on the network when no board is on USB (`--esp32-wifi` forces the network even if one is; `--esp32-wifi ADDRESS` skips discovery). What this costs, plainly:
 
-- The network name and password are now stored in the board's flash, unencrypted. Someone who takes the board can read them out. `--esp32-forget` (over USB) erases them.
+- The network name and password are now stored in the board's flash, unencrypted. Someone who takes the board can read them out. `--esp32-forget` (over USB) erases them from that board; the key file stays, because other boards may share it.
 - The board streams only to a computer holding a random key made during `--esp32-save` and kept in `~/.ravenscope/esp32.key`. That stops other devices on your network from subscribing, but the stream itself is not encrypted or signed: it is as private as the rest of your local network.
 - The computer finds the board with a UDP broadcast on port 8732, so both must be on the same network, and one computer at a time can receive.
 
+**More than one sensor.** RavenScope uses a board on USB and every board it finds on the network together; run `--esp32-save` on each board you want untethered, and they all share the one key. Each board's links are named after it (`ESP32-C6 a1b2 · band 3`), and the room's motion energy is the highest any board reports. A board whose link to the router is too weak delivers frames in fits and starts — below about 8 a second its readings are left out while a healthier board is reporting. The board's own screen shows its frame rate; around 24 a second is healthy. To make that less likely the firmware refuses the slow 802.11b rates, whose frames carry no CSI.
+
 Without a password (`--esp32-ssid NAME` or no `.env`) the board only listens passively to an access point. That needs no credentials but is usually too sparse to be useful: 2.4 GHz beacons are normally sent with 802.11b modulation, which carries no CSI.
 
-On boards with an ILI9341 screen (the ESP32-2432S028 "Cheap Yellow Display") the firmware also draws a status screen: whether it is on Wi-Fi and which network, channel, signal strength and frame rate, a live bar graph of the subcarrier amplitudes, and a motion meter. That screen runs on the board alone, so it shows the board is alive even when RavenScope is not running. `firmware/esp32-csi/tools/gen_font.py` regenerates its fonts.
+On the ESP32-2432S028 "Cheap Yellow Display" (ILI9341) and the Waveshare ESP32-C6-LCD-1.47 (ST7789) the firmware also draws a status screen: whether it is on Wi-Fi and which network, channel, signal strength and frame rate, a live bar graph of the subcarrier amplitudes, and a motion meter. That screen runs on the board alone, so it shows the board is alive even when RavenScope is not running. `firmware/esp32-csi/tools/gen_font.py` regenerates its fonts.
 
 The ESP32 senses the path between **itself** and the router, so place it where people cross that line — ideally across the room from the router, not beside it.
 

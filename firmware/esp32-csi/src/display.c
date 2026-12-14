@@ -1,8 +1,8 @@
 /* Status screen: what the board is doing, plus a live view of the CSI
  * spectrum so movement in the room is visible on the board itself.
  *
- * Wiring is the ESP32-2432S028 ("Cheap Yellow Display") standard: ILI9341 on
- * the HSPI pins, 320x240 landscape. */
+ * The panel, its wiring and its size come from board.h; the layout below
+ * adapts to the height. */
 
 #include "display.h"
 
@@ -18,33 +18,49 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "board.h"
 #include "font_large.h"
 #include "font_small.h"
 #include "motion.h"
-
-#define PIN_SCLK 14
-#define PIN_MOSI 13
-#define PIN_CS 15
-#define PIN_DC 2
-#define PIN_BACKLIGHT 21
-
-#define LCD_W 320
-#define LCD_H 240
 
 /* Spectrum: one bar per usable subcarrier. */
 #define N_BARS 51
 #define BAR_PITCH 6
 #define BAR_W 5
 #define SPEC_X 7
-#define SPEC_Y 100
 #define SPEC_W (N_BARS * BAR_PITCH)
-#define SPEC_H 108
 #define STRIP_ROWS 16
+#define METER_H 10
 
+#if LCD_H >= 240
+/* Title, status line, stats line, spectrum, motion meter. */
+#define SHOW_TITLE 1
+#define TEXT_X 10
+#define DOT_X (LCD_W - 22)
+#define DOT_Y 26
+#define STATUS_Y 48
+#define STATUS_W (LCD_W - 20)
+#define STATS_Y 72
+#define SPEC_Y 100
+#define SPEC_H 108
 #define METER_X 84
 #define METER_Y 219
-#define METER_W (LCD_W - METER_X - 8)
-#define METER_H 10
+#else
+/* Short panel with rounded corners: no title, the status dot shares the first
+ * line, and text keeps clear of the corners. */
+#define SHOW_TITLE 0
+#define TEXT_X 20
+#define DOT_X (LCD_W - 30)
+#define DOT_Y 14
+#define STATUS_Y 5
+#define STATUS_W (LCD_W - 64)
+#define STATS_Y 27
+#define SPEC_Y 51
+#define SPEC_H 90
+#define METER_X 92
+#define METER_Y 153
+#endif
+#define METER_W (LCD_W - METER_X - TEXT_X + 2)
 
 #define RGB(r, g, b) ((uint16_t)((((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | ((b) >> 3)))
 #define COL_BG RGB(11, 15, 26)
@@ -107,6 +123,8 @@ static void lcd_data(const void *data, size_t len)
 
 static void lcd_window(int x, int y, int w, int h)
 {
+    x += LCD_X_OFFSET;
+    y += LCD_Y_OFFSET;
     uint8_t cols[4] = {x >> 8, x, (x + w - 1) >> 8, x + w - 1};
     uint8_t rows[4] = {y >> 8, y, (y + h - 1) >> 8, y + h - 1};
     lcd_cmd(0x2a);
@@ -153,6 +171,17 @@ static bool lcd_init(void)
     };
     gpio_config(&out);
     gpio_set_level(PIN_BACKLIGHT, 0);
+#if PIN_RESET >= 0
+    gpio_config_t rst = {
+        .pin_bit_mask = 1ULL << PIN_RESET,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    gpio_config(&rst);
+    gpio_set_level(PIN_RESET, 0);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    gpio_set_level(PIN_RESET, 1);
+    vTaskDelay(pdMS_TO_TICKS(120));
+#endif
 
     spi_bus_config_t bus = {
         .sclk_io_num = PIN_SCLK,
@@ -183,8 +212,30 @@ static bool lcd_init(void)
         return false;
     }
 
-    /* Each entry: command, parameter count, parameters. 0x36 = 0x28 selects
-     * landscape with BGR colour order; 0x3a = 0x55 selects 16-bit pixels. */
+    /* Each entry: command, parameter count, parameters. 0x36 selects the
+     * orientation and colour order; 0x3a = 0x55 selects 16-bit pixels. */
+#if BOARD_LCD_ST7789
+    static const uint8_t init[] = {
+        0x36, 1, 0x60,                   /* landscape, RGB */
+        0x3a, 1, 0x55,
+        0xb0, 2, 0x00, 0xe8,
+        0xb2, 5, 0x0c, 0x0c, 0x00, 0x33, 0x33,
+        0xb7, 1, 0x35,
+        0xbb, 1, 0x35,
+        0xc0, 1, 0x2c,
+        0xc2, 1, 0x01,
+        0xc3, 1, 0x13,
+        0xc4, 1, 0x20,
+        0xc6, 1, 0x0f,
+        0xd0, 2, 0xa4, 0xa1,
+        0xd6, 1, 0xa1,
+        0xe0, 14, 0xf0, 0x00, 0x04, 0x04, 0x04, 0x05, 0x29, 0x33,
+                  0x3e, 0x38, 0x12, 0x12, 0x28, 0x30,
+        0xe1, 14, 0xf0, 0x07, 0x0a, 0x0d, 0x0b, 0x07, 0x28, 0x33,
+                  0x3e, 0x36, 0x14, 0x14, 0x29, 0x32,
+        0x21, 0,                         /* inversion on: this panel needs it */
+    };
+#else
     static const uint8_t init[] = {
         0xef, 3, 0x03, 0x80, 0x02,
         0xcf, 3, 0x00, 0xc1, 0x30,
@@ -208,8 +259,11 @@ static bool lcd_init(void)
         0xe1, 15, 0x00, 0x0e, 0x14, 0x03, 0x11, 0x07, 0x31, 0xc1,
                   0x48, 0x08, 0x0f, 0x0c, 0x31, 0x36, 0x0f,
     };
+#endif
     lcd_cmd(0x01);                       /* software reset */
     vTaskDelay(pdMS_TO_TICKS(150));
+    lcd_cmd(0x11);                       /* sleep out: the ST7789 wants it first */
+    vTaskDelay(pdMS_TO_TICKS(120));
     for (size_t i = 0; i < sizeof(init);) {
         uint8_t n = init[i + 1];
         lcd_cmd(init[i]);
@@ -328,8 +382,8 @@ static void draw_status(disp_state_t state, const char *ssid, int channel)
         dot = COL_BAD;
         break;
     }
-    draw_dot(LCD_W - 22, 26, 7, dot);
-    draw_text(&font_small, 10, 48, LCD_W - 20, line, COL_TEXT, COL_BG);
+    draw_dot(DOT_X, DOT_Y, 7, dot);
+    draw_text(&font_small, TEXT_X, STATUS_Y, STATUS_W, line, COL_TEXT, COL_BG);
     (void)channel;
 }
 
@@ -341,7 +395,7 @@ static void draw_stats(bool live, int channel, int rssi, int fps)
     } else {
         snprintf(line, sizeof(line), "no signal data yet");
     }
-    draw_text(&font_small, 10, 72, LCD_W - 20, line, COL_DIM, COL_BG);
+    draw_text(&font_small, TEXT_X, STATS_Y, LCD_W - 2 * TEXT_X, line, COL_DIM, COL_BG);
 }
 
 static void draw_spectrum(const float *level)
@@ -382,8 +436,10 @@ static void draw_meter(float value)
 
 static void display_task(void *arg)
 {
-    draw_text(&font_large, 10, 6, 250, "RavenScope", COL_TEXT, COL_BG);
-    draw_text(&font_small, 10, METER_Y - 7, METER_X - 14, "motion", COL_DIM, COL_BG);
+    if (SHOW_TITLE) {
+        draw_text(&font_large, TEXT_X, 6, 250, "RavenScope", COL_TEXT, COL_BG);
+    }
+    draw_text(&font_small, TEXT_X, METER_Y - 7, METER_X - TEXT_X - 4, "motion", COL_DIM, COL_BG);
 
     float level[N_BARS] = {0};      /* drawn bar heights, 0..1 */
     float peak = 1.0f;
