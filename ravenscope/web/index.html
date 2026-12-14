@@ -174,7 +174,7 @@ canvas#radar{position:absolute; inset:0; width:100%; height:100%}
     <div class="live"><span class="led" id="led"></span><span id="live-txt">live</span></div>
     <div class="meta">
       <div>backend <b id="m-backend">—</b> · <b id="m-rate">—</b></div>
-      <div>illuminators <b id="m-links">0</b> · reliable <b id="m-rel">0</b> · unit <b id="m-unit">—</b></div>
+      <div><span id="m-links-label">illuminators</span> <b id="m-links">0</b> · reliable <b id="m-rel">0</b> · unit <b id="m-unit">—</b></div>
     </div>
   </div>
 
@@ -244,7 +244,7 @@ canvas#radar{position:absolute; inset:0; width:100%; height:100%}
         <div class="rv" id="ruview-note"></div>
         <div class="foot">
           Local-only · nothing leaves this machine · no camera, microphone, or wearable.<br>
-          Locked tiers need a CSI source (ESP32-S3, ~$9) — RSSI alone cannot produce them.
+          <span id="foot-locked">Locked tiers need a CSI source (ESP32-S3, ~$9) — RSSI alone cannot produce them.</span>
         </div>
       </div>
     </div>
@@ -363,7 +363,13 @@ function applySnap(d){
   if(tickTimes.length>1) rate=(tickTimes.length/((now-tickTimes[0])/1000)).toFixed(1)+' Hz';
 
   $('#m-backend').textContent=d.backend_desc||d.backend||'—';
+  // A CSI backend reports sub-bands of one access point, not separate APs.
+  const csi=d.quantity==='csi';
   $('#m-unit').textContent=d.unit; $('#m-links').textContent=d.n_links;
+  $('#m-links-label').textContent=csi?'sub-bands':'illuminators';
+  $('#foot-locked').textContent=csi
+    ? 'CSI source connected. The locked tiers are not implemented.'
+    : 'Locked tiers need a CSI source (ESP32-S3, ~$9) — RSSI alone cannot produce them.';
   $('#m-rel').textContent=d.n_reliable; $('#m-rate').textContent=rate;
 
   const st=d.state, col=STATE_COLOR[st]||'#9fb0c3';
@@ -384,10 +390,11 @@ function applySnap(d){
   } else cb.style.display='none';
 
   const secs=d.sectors||[0,0,0]; const names=['left','center','right'];
-  const dirOK=(d.n_reliable||d.n_links||0)>=2;
+  const dirOK=!csi && (d.n_reliable||d.n_links||0)>=2;
   const dc=$('#cap-dir');
   dc.classList.toggle('live', dirOK); dc.classList.toggle('lock', !dirOK);
   $('#cap-dir-txt').textContent = dirOK ? 'Direction' : 'Direction · needs ≥2 APs';
+  const linkUnit = d.unit==='proxy' ? 'dBm' : (d.unit||'dBm');
   for(let i=0;i<3;i++){ const el=$('#sec'+i);
     el.classList.toggle('on', dirOK && d.sector===names[i] && d.energy>THR.still);
     el.querySelector('.v').textContent = dirOK ? (secs[i]||0).toFixed(2) : '—'; }
@@ -397,7 +404,7 @@ function applySnap(d){
     row.className='link'+(lk.reliable?'':' dead');
     row.innerHTML=`<div class="nm">${linkName(lk)}</div>
       <div class="spark"><i style="width:${Math.min(100,(lk.energy||0)*100)}%"></i></div>
-      <div class="rssi">${lk.rssi} dBm</div>`;
+      <div class="rssi">${lk.rssi} ${linkUnit}</div>`;
     wrap.appendChild(row); });
 
   if(d.ruview_note) $('#ruview-note').textContent=d.ruview_note;

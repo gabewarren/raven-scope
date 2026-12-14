@@ -96,10 +96,18 @@ class LinkProcessor:
         baseline_alpha: float = 0.02,
         motion_window: int = 16,
         hampel_window: int = 7,
+        min_floor: float = 0.3,
+        energy_scale: Optional[float] = None,
     ):
         self.stats = LinkStats(bssid=bssid, ssid=ssid)
         self.hampel = Hampel(window=hampel_window)
         self.baseline_alpha = baseline_alpha
+        # Smallest noise floor ever trusted, in dB.
+        self.min_floor = min_floor
+        # dB above the floor at which energy reaches ~0.63. None scales it with
+        # the link's own floor, which suits RSSI: a noisier link needs a bigger
+        # swing. A fixed value suits finer-grained sources such as CSI.
+        self.energy_scale = energy_scale
         self.detrended: Deque[float] = deque(maxlen=motion_window)
         # calibration noise floor for this link (set during calibrate())
         self.noise_floor: float = 0.0
@@ -138,10 +146,10 @@ class LinkProcessor:
 
         # Coherence gate: a link is trustworthy if it actually moves above its
         # own calibrated noise floor. Dead/echoey links contribute ~nothing.
-        floor = max(self.noise_floor, 0.3)
+        floor = max(self.noise_floor, self.min_floor)
         excess = max(0.0, rms - floor)
         # squash into 0..~1 with a soft knee at ~3x the floor
-        s.energy = 1.0 - math.exp(-excess / (1.5 * floor))
+        s.energy = 1.0 - math.exp(-excess / (self.energy_scale or 1.5 * floor))
         s.coherence = min(1.0, excess / (3.0 * floor)) if floor > 0 else 0.0
         s.reliable = s.samples > 8 and floor < 8.0  # absurd noise => unreliable
         return s
@@ -151,7 +159,7 @@ class LinkProcessor:
             # use a high-ish percentile so normal jitter doesn't read as motion
             vals = sorted(self.noise_cal)
             idx = min(len(vals) - 1, int(0.75 * len(vals)))
-            self.noise_floor = max(vals[idx], 0.3)
+            self.noise_floor = max(vals[idx], self.min_floor)
 
 
 class AnomalyZScore:

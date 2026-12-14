@@ -19,8 +19,11 @@ starts and is held in the board's RAM only: it is never written to its flash.
 To fit the existing pipeline (one dBm-like value per link), the 51 usable
 subcarriers are grouped into a few sub-bands and each sub-band is presented as
 its own link: its level relative to the frame's mean amplitude, which cancels
-the receiver's automatic gain, offset by the smoothed RSSI so the dashboard
-shows a familiar dBm scale. Stdlib only: the serial port is driven with termios.
+the receiver's automatic gain, offset by the smoothed RSSI so the numbers sit
+on a familiar scale. Those values are decibels, not calibrated power, so the
+unit is reported as "dB" rather than "dBm". The links are slices of one access
+point's spectrum, not separate access points, so they carry no direction.
+Stdlib only: the serial port is driven with termios.
 """
 
 from __future__ import annotations
@@ -118,6 +121,15 @@ class Esp32CsiBackend(CaptureBackend):
     name = "esp32"
     description = "ESP32 CSI over USB serial"
     quantity = "csi"
+    # CSI is far finer than RSSI, so the RSSI defaults read any occupied room
+    # as ACTIVE. Two changes, set from a recorded still / sitting / walking
+    # session:
+    #  * a fast baseline (about 2 s instead of 20 s). When someone moves and
+    #    then stops, the spectrum settles into a new shape; a slow baseline
+    #    keeps reporting that offset as motion long after they are still.
+    #  * a fixed energy scale in dB, so sitting at a desk lands in STILL and
+    #    walking in MOTION instead of both saturating.
+    link_params = {"baseline_alpha": 0.2, "energy_scale": 3.0}
 
     def __init__(self, port: Optional[str] = None, ssid: Optional[str] = None,
                  password: Optional[str] = None,
@@ -257,7 +269,7 @@ class Esp32CsiBackend(CaptureBackend):
         else:
             self._rssi_smooth += 0.05 * (rssi - self._rssi_smooth)
 
-        s = Sample(ts=time.time(), primary=_RSSI_KEY, unit="dBm")
+        s = Sample(ts=time.time(), primary=_RSSI_KEY, unit="dB")
         label = self._ap_ssid or "ESP32"
         s.links[_RSSI_KEY] = rssi
         s.ssids[_RSSI_KEY] = f"{label} · total"

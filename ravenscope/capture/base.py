@@ -21,7 +21,7 @@ class Sample:
     links: Dict[str, float] = field(default_factory=dict)
     ssids: Dict[str, str] = field(default_factory=dict)
     primary: Optional[str] = None      # the connected AP's bssid, if known
-    unit: str = "dBm"                  # "dBm" or "proxy"
+    unit: str = "dBm"                  # "dBm", "proxy", or "dB" (CSI levels)
 
     @property
     def n(self) -> int:
@@ -32,8 +32,13 @@ class CaptureBackend:
     name = "base"
     #: human description shown in the capability report / dashboard
     description = "abstract backend"
-    #: what physical quantity this backend yields
+    #: what physical quantity this backend yields: "rssi" (one value per
+    #: access point), "proxy" (ping jitter) or "csi" (sub-bands of one access
+    #: point's spectrum, which carry no direction)
     quantity = "rssi"
+    #: keyword overrides for the per-link DSP (`dsp.LinkProcessor`), for
+    #: backends whose signal behaves differently from laptop RSSI
+    link_params: Dict[str, float] = {}
 
     def available(self) -> bool:
         """Cheap check: can this backend run on this machine right now?"""

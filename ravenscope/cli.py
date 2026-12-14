@@ -90,13 +90,22 @@ def main(argv=None) -> int:
     print(f"  sample interval : {args.interval:.2f}s   calibration: {args.calibrate:.0f}s")
     if backend.quantity == "proxy":
         print("  note            : using ping-jitter proxy (no RSSI tool found)")
+    capability_note = rv.note
+    if backend.quantity == "csi":
+        print("  note            : CSI links are sub-bands of one access point; "
+              "no direction")
+        # The probe's note tells the user to add a CSI source. One is in use.
+        capability_note = (
+            "CSI source active: motion and presence come from per-subcarrier "
+            "amplitudes. Breathing, heart rate, pose and through-wall imaging "
+            "are not implemented.")
     print()
 
     store = None if args.no_store else Store(args.db)
     engine = SensingEngine(
         backend=backend, store=store, interval=args.interval,
         calibrate_seconds=args.calibrate, state_cfg=StateConfig(),
-        ruview_note=rv.note, ruview_installed=rv.installed)
+        ruview_note=capability_note, ruview_installed=rv.installed)
     engine.start()
 
     if args.headless:

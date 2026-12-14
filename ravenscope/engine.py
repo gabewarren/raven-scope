@@ -37,6 +37,7 @@ class Snapshot:
     calib_remaining: float = 0.0
     backend: str = ""
     backend_desc: str = ""
+    quantity: str = "rssi"
     unit: str = "dBm"
     sector: str = ""
     sector_conf: float = 0.0
@@ -64,6 +65,7 @@ class SensingEngine:
         self.anomaly = AnomalyZScore()
         self.snapshot = Snapshot(backend=backend.name,
                                  backend_desc=backend.description,
+                                 quantity=backend.quantity,
                                  ruview_note=ruview_note,
                                  ruview_installed=ruview_installed)
         self._stop = threading.Event()
@@ -126,7 +128,8 @@ class SensingEngine:
         for bssid, rssi in sample.links.items():
             if bssid not in self.procs:
                 self.procs[bssid] = LinkProcessor(
-                    bssid, ssid=sample.ssids.get(bssid, ""))
+                    bssid, ssid=sample.ssids.get(bssid, ""),
+                    **self.backend.link_params)
                 self.order.append(bssid)
             self.procs[bssid].push(rssi, calibrating)
 
@@ -165,6 +168,7 @@ class SensingEngine:
                                 (time.time() - self._t_start)),
             backend=self.backend.name,
             backend_desc=self.backend.description,
+            quantity=self.backend.quantity,
             unit=sample.unit,
             sector=_SECTOR_NAMES[sec_idx] if sec_idx >= 0 else "",
             sector_conf=round(sec_conf, 2),
