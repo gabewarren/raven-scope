@@ -61,16 +61,16 @@ class RoomState:
             return EMPTY
 
         t = lvl(energy)
-        # hysteresis: to step DOWN a level, require energy below the lower
-        # level's enter threshold minus the hysteresis band.
+        # Hysteresis: once in a level, stay until energy falls the hysteresis
+        # band below that level's own enter threshold, then settle wherever the
+        # energy now sits. (Comparing against the *lower* level's threshold made
+        # EMPTY unreachable, its threshold being zero, and left MOTION stuck
+        # until the room was nearly silent.)
         if _ORDER[t] < cur:
-            thresholds = {ACTIVE: c.active_enter, MOTION: c.motion_enter,
-                          STILL: c.still_enter, EMPTY: 0.0}
-            step_down_to = self.state
-            for s in (ACTIVE, MOTION, STILL, EMPTY):
-                if _ORDER[s] < cur and energy < thresholds[s] - c.hysteresis:
-                    step_down_to = s
-            return step_down_to
+            enter = {ACTIVE: c.active_enter, MOTION: c.motion_enter,
+                     STILL: c.still_enter}
+            if energy >= enter[self.state] - c.hysteresis:
+                return self.state
         return t
 
     def update(self, energy: float, now: Optional[float] = None
