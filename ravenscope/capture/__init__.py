@@ -37,7 +37,10 @@ def select_backend(kind: str = "auto", iface: Optional[str] = None,
                    allow_sudo: bool = False, ping_host: Optional[str] = None,
                    esp32_port: Optional[str] = None,
                    esp32_ssid: Optional[str] = None,
-                   esp32_env: Optional[str] = None) -> CaptureBackend:
+                   esp32_env: Optional[str] = None,
+                   esp32_wifi: Optional[str] = None,
+                   esp32_save: bool = False,
+                   esp32_key: Optional[str] = None) -> CaptureBackend:
     """Pick a capture backend.
 
     kind: auto | linux | macos | windows | ping | simulate | esp32
@@ -53,7 +56,8 @@ def select_backend(kind: str = "auto", iface: Optional[str] = None,
         env_ssid, env_password = load_wifi_env(esp32_env) if esp32_env else (None, None)
         ssid = esp32_ssid or env_ssid
         password = env_password if ssid == env_ssid else None
-        b = Esp32CsiBackend(port=esp32_port, ssid=ssid, password=password)
+        b = Esp32CsiBackend(port=esp32_port, ssid=ssid, password=password,
+                            wifi=esp32_wifi, save=esp32_save, key_path=esp32_key)
         if not b.available():
             raise RuntimeError(f"esp32 backend unavailable: {b.error}")
         return b

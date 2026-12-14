@@ -8,6 +8,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "emit.h"
+
 #define N_USED 51          /* usable subcarriers: bins 38..63 and 2..26 */
 #define PERIOD_MS 100
 /* Mean change in spectrum shape is about 0.03 in a still room and 0.2 or more
@@ -72,7 +74,9 @@ static void motion_task(void *arg)
         /* Rise fast, fall slower, so brief movement stays visible. */
         level += (target > level ? 0.6f : 0.15f) * (target - level);
         s_level = level;
-        printf("RS,MOTION,%d\n", (int)(level * 100 + 0.5f));
+        char line[24];
+        int n = snprintf(line, sizeof(line), "RS,MOTION,%d\n", (int)(level * 100 + 0.5f));
+        emit_line(line, (size_t)n);
     }
 }
 

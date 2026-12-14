@@ -82,7 +82,7 @@ python3 -m ravenscope --backend linux       # nmcli / iw       (best multi-AP)
 python3 -m ravenscope --backend windows      # netsh wlan       (good multi-AP)
 python3 -m ravenscope --backend macos        # CoreWLAN / airport / wdutil / system_profiler
 python3 -m ravenscope --backend ping         # universal fallback (gateway RTT jitter)
-python3 -m ravenscope --backend esp32        # CSI from an ESP32 on USB (see below)
+python3 -m ravenscope --backend esp32        # CSI from an ESP32, on USB or Wi-Fi (see below)
 
 # Longer baseline calibration (default 30s)
 python3 -m ravenscope --calibrate 45
@@ -127,7 +127,7 @@ A single self-contained HTML page in an Apple-style frosted-glass idiom: translu
 
 ## ESP32 CSI backend (optional hardware)
 
-A laptop only reports RSSI: one number for the whole channel. An ESP32 plugged in over USB can report **Channel State Information** instead — the amplitude of each OFDM subcarrier, about 25 times a second. A moving body reshapes that frequency response well before it shifts the total power, so this is a much more sensitive motion and presence signal than laptop RSSI.
+A laptop only reports RSSI: one number for the whole channel. An ESP32 can report **Channel State Information** instead — the amplitude of each OFDM subcarrier, about 25 times a second. A moving body reshapes that frequency response well before it shifts the total power, so this is a much more sensitive motion and presence signal than laptop RSSI.
 
 What it changes, honestly: **better motion / presence / activity detection.** It does not, by itself, unlock breathing, heart rate, pose or imaging — nothing in RavenScope computes those yet. The dashboard shows the link as six sub-bands plus the total power, in dB rather than dBm because they are relative levels, not calibrated power. Those sub-bands are slices of one access point's spectrum, so the left / center / right direction meter is switched off with this backend. The board measures motion itself — how much the shape of the spectrum is changing, ten times a second — and RavenScope uses that number as the room's motion energy, so the dashboard and the board's own screen always show the same thing. In a recorded session it read a still room as EMPTY, sitting at a desk mostly as STILL and walking mostly as ACTIVE. A person holding perfectly still reads the same as an empty room. The per-sub-band bars come from RavenScope's own DSP with settings suited to CSI (`link_params` in `ravenscope/capture/esp32_csi.py`).
 
@@ -149,6 +149,18 @@ What it changes, honestly: **better motion / presence / activity detection.** It
    ```
 
 The board joins that network and pings the router; each reply is a frame whose CSI it reports. The password is sent to the board over the USB cable at startup and kept in its RAM only — it is never written to the board's flash. Use `--esp32-port` to pick the serial device and `--esp32-env` to point at a different credentials file.
+
+**Untethered (optional).** The board is already on your network, so it does not need the USB cable for anything but power. Run once over USB with `--esp32-save`:
+
+```bash
+python3 -m ravenscope --backend esp32 --esp32-save
+```
+
+After that the board joins the network by itself whenever it has power — a wall charger or a power bank will do — and `python3 -m ravenscope --backend esp32` finds it on the network when no board is on USB (`--esp32-wifi` forces the network even if one is; `--esp32-wifi ADDRESS` skips discovery). What this costs, plainly:
+
+- The network name and password are now stored in the board's flash, unencrypted. Someone who takes the board can read them out. `--esp32-forget` (over USB) erases them.
+- The board streams only to a computer holding a random key made during `--esp32-save` and kept in `~/.ravenscope/esp32.key`. That stops other devices on your network from subscribing, but the stream itself is not encrypted or signed: it is as private as the rest of your local network.
+- The computer finds the board with a UDP broadcast on port 8732, so both must be on the same network, and one computer at a time can receive.
 
 Without a password (`--esp32-ssid NAME` or no `.env`) the board only listens passively to an access point. That needs no credentials but is usually too sparse to be useful: 2.4 GHz beacons are normally sent with 802.11b modulation, which carries no CSI.
 

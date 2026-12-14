@@ -14,7 +14,13 @@
  *            This is often sparse: 2.4 GHz beacons usually use 802.11b
  *            modulation, which has no OFDM training field and so no CSI.
  *
- * Serial protocol, 115200 baud, one record per line:
+ * Untethered use: the `P` command also saves the network to flash, with a
+ * 16-byte key. The board then joins by itself at power-up and streams the same
+ * records over UDP to a host on the network that proves it holds the key, so
+ * it needs nothing from USB but power.
+ *
+ * Protocol, one record per line (serial at 115200 baud, or one or more lines
+ * per UDP datagram):
  *
  *   device -> host
  *     RS,LOCK,<channel>,<rssi>,<bssid>,<ssid>   sensing this access point
@@ -26,10 +32,23 @@
  *     RS,INFO,<text>                            status message
  *
  *   host -> device
- *     J,<ssid hex>,<password hex>   join this network (UTF-8 bytes as hex)
+ *     J,<ssid hex>,<password hex>   join this network (UTF-8 bytes as hex);
+ *                                   nothing is written to flash
+ *     P,<ssid hex>,<password hex>,<key hex>
+ *                                   join, and save the network and the 16-byte
+ *                                   key to flash for untethered use
+ *     F            forget the saved network and key
  *     T,<ssid>     listen passively to this network (empty ssid = strongest
  *                  AP in range)
  *     ?            report the current lock again
+ *
+ *   network host -> device, UDP port 8732
+ *     RS?,<counter>,<mac>   subscribe for the next five seconds. <counter> is a
+ *                           number that only ever increases; <mac> is the first
+ *                           8 bytes, as hex, of HMAC-SHA256(key,
+ *                           "<counter>|<sender's IP address>"). Binding the
+ *                           sender's address stops another machine replaying a
+ *                           captured request to redirect the stream to itself.
  */
 
 #include <math.h>
@@ -43,12 +62,17 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/ip_addr.h"
+#include "lwip/sockets.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "ping/ping_sock.h"
+#include "psa/crypto.h"
 
 #include "display.h"
+#include "emit.h"
 #include "motion.h"
 
 #define SUBCARRIERS 64
@@ -57,6 +81,10 @@
 #define PING_PERIOD_MS 40           /* joined mode: 25 pings per second */
 #define SILENCE_RESCAN_MS 8000      /* passive: AP moved channel or vanished */
 #define RECONNECT_DELAY_MS 2000
+#define UDP_PORT 8732
+#define SUBSCRIBE_US (5 * 1000 * 1000)
+#define KEY_BYTES 16
+#define NVS_NAMESPACE "ravenscope"
 #define MAX_APS 20
 
 typedef enum { MODE_PASSIVE, MODE_JOIN } sensor_mode_t;
@@ -82,6 +110,31 @@ static int64_t s_last_emit_us;
 static esp_ip4_addr_t s_gateway;
 static esp_ping_handle_t s_ping;
 static wifi_ap_record_t s_aps[MAX_APS];
+
+/* Network streaming: only to a host that proves it holds the saved key. */
+static uint8_t s_key[KEY_BYTES];
+static bool s_have_key;
+static int s_udp_sock = -1;
+static SemaphoreHandle_t s_net_lock;
+static struct sockaddr_in s_subscriber;
+static int64_t s_subscribed_until_us;
+static uint64_t s_last_counter;
+
+void emit_line(const char *line, size_t len)
+{
+    fwrite(line, 1, len, stdout);
+    fflush(stdout);
+    if (s_udp_sock < 0) {
+        return;
+    }
+    /* Held across the send so only one task writes to the socket at a time. */
+    xSemaphoreTake(s_net_lock, portMAX_DELAY);
+    if (esp_timer_get_time() < s_subscribed_until_us) {
+        sendto(s_udp_sock, line, len, 0, (struct sockaddr *)&s_subscriber,
+               sizeof(s_subscriber));
+    }
+    xSemaphoreGive(s_net_lock);
+}
 
 static void csi_cb(void *ctx, wifi_csi_info_t *info)
 {
@@ -128,8 +181,7 @@ static void output_task(void *arg)
             line[n++] = hex[f.amp[i] & 0x0f];
         }
         line[n++] = '\n';
-        fwrite(line, 1, n, stdout);
-        fflush(stdout);
+        emit_line(line, (size_t)n);
     }
 }
 
@@ -139,9 +191,12 @@ static void report_lock(void)
         printf("RS,INFO,not locked\n");
         return;
     }
-    printf("RS,LOCK,%d,%d,%02x:%02x:%02x:%02x:%02x:%02x,%s\n", s_channel,
-           s_lock_rssi, s_bssid[0], s_bssid[1], s_bssid[2], s_bssid[3],
-           s_bssid[4], s_bssid[5], s_ssid);
+    char line[96];
+    int n = snprintf(line, sizeof(line),
+                     "RS,LOCK,%d,%d,%02x:%02x:%02x:%02x:%02x:%02x,%s\n", s_channel,
+                     s_lock_rssi, s_bssid[0], s_bssid[1], s_bssid[2], s_bssid[3],
+                     s_bssid[4], s_bssid[5], s_ssid);
+    emit_line(line, (size_t)n);
 }
 
 static void start_csi(void)
@@ -324,6 +379,151 @@ static bool hex_decode(const char *in, size_t len, char *out, size_t cap)
     return true;
 }
 
+/* ---- saved network ---------------------------------------------------- */
+
+static void saved_network_write(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        printf("RS,INFO,could not save the network\n");
+        return;
+    }
+    nvs_set_str(h, "ssid", s_target_ssid);
+    nvs_set_str(h, "pass", s_password);
+    nvs_set_blob(h, "key", s_key, KEY_BYTES);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static bool saved_network_read(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    size_t ssid_len = sizeof(s_target_ssid), pass_len = sizeof(s_password);
+    size_t key_len = KEY_BYTES;
+    bool ok = nvs_get_str(h, "ssid", s_target_ssid, &ssid_len) == ESP_OK &&
+              nvs_get_str(h, "pass", s_password, &pass_len) == ESP_OK &&
+              nvs_get_blob(h, "key", s_key, &key_len) == ESP_OK &&
+              key_len == KEY_BYTES && s_target_ssid[0] != '\0';
+    nvs_close(h);
+    if (!ok) {
+        s_target_ssid[0] = '\0';
+        s_password[0] = '\0';
+    }
+    return ok;
+}
+
+static void saved_network_erase(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_all(h);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+/* ---- network subscribers --------------------------------------------- */
+
+static bool hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg,
+                        size_t msg_len, uint8_t out[32])
+{
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    psa_key_id_t id;
+    if (psa_crypto_init() != PSA_SUCCESS ||
+        psa_import_key(&attr, key, key_len, &id) != PSA_SUCCESS) {
+        return false;
+    }
+    size_t out_len = 0;
+    psa_status_t st = psa_mac_compute(id, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, msg_len,
+                                      out, 32, &out_len);
+    psa_destroy_key(id);
+    return st == PSA_SUCCESS && out_len == 32;
+}
+
+/* "RS?,<counter>,<16 hex>": true if the sender proves it holds our key. */
+static bool hello_is_valid(const char *msg, const struct sockaddr_in *from)
+{
+    if (strncmp(msg, "RS?,", 4) != 0) {
+        return false;
+    }
+    char *end;
+    uint64_t counter = strtoull(msg + 4, &end, 10);
+    if (end == msg + 4 || *end != ',' || counter <= s_last_counter) {
+        return false;
+    }
+    const char *mac_hex = end + 1;
+    uint8_t claimed[8];
+    for (int i = 0; i < 8; i++) {
+        int hi = hex_nibble(mac_hex[2 * i]);
+        int lo = hi < 0 ? -1 : hex_nibble(mac_hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        claimed[i] = (uint8_t)(hi << 4 | lo);
+    }
+    char ip[16];
+    inet_ntoa_r(from->sin_addr, ip, sizeof(ip));
+    char signed_text[48];
+    int n = snprintf(signed_text, sizeof(signed_text), "%.*s|%s",
+                     (int)(end - (msg + 4)), msg + 4, ip);
+    uint8_t mac[32];
+    if (!hmac_sha256(s_key, KEY_BYTES, (const uint8_t *)signed_text, (size_t)n, mac)) {
+        return false;
+    }
+    uint8_t diff = 0;
+    for (int i = 0; i < 8; i++) {
+        diff |= (uint8_t)(mac[i] ^ claimed[i]);
+    }
+    if (diff != 0) {
+        return false;
+    }
+    s_last_counter = counter;
+    return true;
+}
+
+static void udp_task(void *arg)
+{
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(UDP_PORT),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (sock < 0 || bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        printf("RS,INFO,network streaming unavailable\n");
+        vTaskDelete(NULL);
+        return;
+    }
+    s_udp_sock = sock;
+    char msg[64];
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        int n = recvfrom(sock, msg, sizeof(msg) - 1, 0, (struct sockaddr *)&from, &from_len);
+        if (n <= 0) {
+            continue;
+        }
+        msg[n] = '\0';
+        if (!s_have_key || !hello_is_valid(msg, &from)) {
+            continue;
+        }
+        xSemaphoreTake(s_net_lock, portMAX_DELAY);
+        s_subscriber = from;
+        s_subscribed_until_us = esp_timer_get_time() + SUBSCRIBE_US;
+        xSemaphoreGive(s_net_lock);
+        /* Answer every request so the host learns what is being sensed. */
+        if (s_locked) {
+            report_lock();
+        }
+    }
+}
+
 typedef enum { CMD_NONE, CMD_LOCK, CMD_JOIN } command_t;
 
 static command_t handle_command(char *line)
@@ -337,25 +537,47 @@ static command_t handle_command(char *line)
         s_password[0] = '\0';
         return CMD_LOCK;
     }
-    if (line[0] == 'J' && line[1] == ',') {
+    if ((line[0] == 'J' || line[0] == 'P') && line[1] == ',') {
+        bool save = line[0] == 'P';
         char ssid[33];
         char password[65];
+        char key[KEY_BYTES + 1];
         const char *sep = strchr(line + 2, ',');
+        const char *sep2 = sep ? strchr(sep + 1, ',') : NULL;
+        size_t pass_hex = !sep ? 0 : sep2 ? (size_t)(sep2 - (sep + 1)) : strlen(sep + 1);
         if (!sep || !hex_decode(line + 2, sep - (line + 2), ssid, sizeof(ssid)) ||
-            !hex_decode(sep + 1, strlen(sep + 1), password, sizeof(password)) ||
-            ssid[0] == '\0') {
+            !hex_decode(sep + 1, pass_hex, password, sizeof(password)) ||
+            ssid[0] == '\0' || (save != (sep2 != NULL)) ||
+            (save && (strlen(sep2 + 1) != KEY_BYTES * 2 ||
+                      !hex_decode(sep2 + 1, KEY_BYTES * 2, key, sizeof(key))))) {
             printf("RS,INFO,bad join command\n");
             return CMD_NONE;
         }
-        /* Already on that network: nothing to redo. */
-        if (s_mode == MODE_JOIN && s_locked && strcmp(ssid, s_target_ssid) == 0 &&
-            strcmp(password, s_password) == 0) {
-            report_lock();
-            return CMD_NONE;
-        }
+        bool already_on = s_mode == MODE_JOIN && s_locked &&
+                          strcmp(ssid, s_target_ssid) == 0 &&
+                          strcmp(password, s_password) == 0;
         strlcpy(s_target_ssid, ssid, sizeof(s_target_ssid));
         strlcpy(s_password, password, sizeof(s_password));
+        if (save) {
+            memcpy(s_key, key, KEY_BYTES);
+            s_have_key = true;
+            s_last_counter = 0;
+            saved_network_write();
+            printf("RS,INFO,network saved\n");
+        }
+        if (already_on) {
+            report_lock();   /* nothing to redo */
+            return CMD_NONE;
+        }
         return CMD_JOIN;
+    }
+    if (line[0] == 'F') {
+        saved_network_erase();
+        s_have_key = false;
+        s_target_ssid[0] = '\0';
+        s_password[0] = '\0';
+        printf("RS,INFO,network forgotten\n");
+        return CMD_LOCK;
     }
     return CMD_NONE;
 }
@@ -387,11 +609,21 @@ void app_main(void)
 
     uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0);
 
+    s_net_lock = xSemaphoreCreateMutex();
     s_frames = xQueueCreate(16, sizeof(frame_t));
     xTaskCreate(output_task, "csi_out", 4096, NULL, 5, NULL);
+    xTaskCreate(udp_task, "udp", 4096, NULL, 4, NULL);
     motion_start();
 
-    printf("RS,INFO,ravenscope-csi 3 ready\n");
+    printf("RS,INFO,ravenscope-csi 4 ready\n");
+
+    /* A saved network means the board may be running with no host on USB:
+     * join it without being asked. */
+    if (saved_network_read()) {
+        s_have_key = true;
+        s_mode = MODE_JOIN;
+        join_network();
+    }
 
     bool need_lock = true;   /* passive mode wants a (re)scan */
     char line[256];

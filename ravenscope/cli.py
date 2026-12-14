@@ -5,7 +5,7 @@ Examples
     raven-scope                     # auto-detect WiFi, open dashboard
     raven-scope --simulate          # preview with the physics simulator
     raven-scope --backend ping      # universal gateway-jitter fallback
-    raven-scope --backend esp32     # CSI from an ESP32 on USB (see firmware/)
+    raven-scope --backend esp32     # CSI from an ESP32 (see firmware/)
     raven-scope --calibrate 45      # longer baseline learning
     raven-scope --port 9000 --no-browser
 """
@@ -19,6 +19,7 @@ import time
 import webbrowser
 
 from .capture import select_backend
+from .capture.esp32_csi import DEFAULT_KEY_PATH, Esp32CsiBackend
 from .capture.ruview_csi import probe as probe_ruview
 from .engine import SensingEngine
 from .server import make_server
@@ -55,6 +56,21 @@ def main(argv=None) -> int:
     p.add_argument("--esp32-env", default=".env",
                    help="esp32: file with ssid= and password= lines; with a "
                         "password the board joins the network (default .env)")
+    p.add_argument("--esp32-save", action="store_true",
+                   help="esp32: over USB, store the network and its password "
+                        "on the board so it can then run from any power "
+                        "source, with no USB connection to this computer")
+    p.add_argument("--esp32-wifi", nargs="?", const="", default=None,
+                   metavar="ADDRESS",
+                   help="esp32: reach a board set up with --esp32-save over "
+                        "the network even if one is on USB; ADDRESS skips "
+                        "discovery")
+    p.add_argument("--esp32-forget", action="store_true",
+                   help="esp32: over USB, erase the saved network from the "
+                        "board, delete its key here, and exit")
+    p.add_argument("--esp32-key", default=DEFAULT_KEY_PATH,
+                   help=f"esp32: file holding the key shared with the board "
+                        f"(default {DEFAULT_KEY_PATH})")
     p.add_argument("--allow-sudo", action="store_true",
                    help="macOS: permit `sudo wdutil` for faster RSSI")
     p.add_argument("--interval", type=float, default=0.4,
@@ -72,6 +88,15 @@ def main(argv=None) -> int:
 
     kind = "simulate" if args.simulate else args.backend
 
+    if args.esp32_forget:
+        b = Esp32CsiBackend(port=args.esp32_port, key_path=args.esp32_key)
+        if not b.forget():
+            print(f"  ✗ could not erase the saved network: {b.error}",
+                  file=sys.stderr)
+            return 2
+        print("  saved network erased from the board; key deleted")
+        return 0
+
     print(_BANNER)
     try:
         backend = select_backend(kind=kind, iface=args.iface,
@@ -79,7 +104,10 @@ def main(argv=None) -> int:
                                  ping_host=args.ping_host,
                                  esp32_port=args.esp32_port,
                                  esp32_ssid=args.esp32_ssid,
-                                 esp32_env=args.esp32_env)
+                                 esp32_env=args.esp32_env,
+                                 esp32_wifi=args.esp32_wifi,
+                                 esp32_save=args.esp32_save,
+                                 esp32_key=args.esp32_key)
     except RuntimeError as e:
         print(f"  ✗ {e}", file=sys.stderr)
         return 2
@@ -94,6 +122,11 @@ def main(argv=None) -> int:
     if backend.quantity == "csi":
         print("  note            : CSI links are sub-bands of one access point; "
               "no direction")
+        if getattr(backend, "saved", False):
+            print("  note            : network saved on the board; it now joins "
+                  "by itself and needs USB only for power")
+            print(f"                    key kept in {args.esp32_key}; undo with "
+                  "--esp32-forget")
         # The probe's note tells the user to add a CSI source. One is in use.
         capability_note = (
             "CSI source active: motion and presence come from per-subcarrier "
