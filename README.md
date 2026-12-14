@@ -80,7 +80,7 @@ python3 -m ravenscope --headless --host 0.0.0.0 --port 8731
 # Pick a backend explicitly
 python3 -m ravenscope --backend linux       # nmcli / iw       (best multi-AP)
 python3 -m ravenscope --backend windows      # netsh wlan       (good multi-AP)
-python3 -m ravenscope --backend macos        # airport / wdutil / system_profiler
+python3 -m ravenscope --backend macos        # CoreWLAN / airport / wdutil / system_profiler
 python3 -m ravenscope --backend ping         # universal fallback (gateway RTT jitter)
 
 # Longer baseline calibration (default 30s)
@@ -117,7 +117,7 @@ Every neighboring router or repeater is treated as a free radar illuminator: the
 
 - **Linux** — `nmcli` for multi-AP scans, falls back to `iw`. Best multi-AP support.
 - **Windows** — `netsh wlan show interfaces` plus `show networks mode=bssid`. Good multi-AP support.
-- **macOS** — Apple removed the old `airport` tool and now **redacts the network name (SSID)** from `wdutil`/`system_profiler` unless the process has Location Services permission. RSSI still flows, so sensing works; if the SSID shows blank, grant the terminal app Location access, otherwise RavenScope shows the network as hidden. The no-sudo `system_profiler` path also parses the **"Other Local Wi-Fi Networks"** list, so several illuminators (connected AP + visible neighbours) are available without sudo and direction becomes meaningful — but those neighbour readings come from the periodic scan (slow to refresh), so the connected AP still does most of the live motion work. `--backend ping` remains a reliable universal alternative.
+- **macOS** — Apple removed the old `airport` tool, so RavenScope reads the **CoreWLAN** framework directly (through stdlib `ctypes` — still no dependencies, no sudo), which returns the connected AP's RSSI in a few milliseconds. macOS **redacts network names (SSID/BSSID)** unless the process has Location Services permission. RSSI still flows, so sensing works; without that permission RavenScope shows the connected network as hidden and cannot track neighbouring APs, so it runs on the single connected link. With it, neighbours from the system's periodic scan are added as extra illuminators and direction becomes meaningful — but they are slow to refresh, so the connected AP still does most of the live motion work. `system_profiler` remains as a last-resort fallback; it takes 10s+ per read on recent macOS. `--backend ping` remains a reliable universal alternative.
 - **Anything** — `--backend ping` measures gateway round-trip-time jitter as a motion proxy. Lower fidelity, but works everywhere with no privileges.
 
 ## Dashboard
