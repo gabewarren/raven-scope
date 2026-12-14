@@ -367,7 +367,10 @@ static void finish_join(void)
     ip_addr_set_ip4_u32(&ping.target_addr, s_gateway.addr);
     ping.count = ESP_PING_COUNT_INFINITE;
     ping.interval_ms = PING_PERIOD_MS;
-    ping.timeout_ms = 500;
+    /* Wait no longer than one period for a reply. The ping task sends
+     * nothing while it waits, so a longer timeout turns every lost reply into
+     * a gap, and on a weak link those gaps swallow most of the frames. */
+    ping.timeout_ms = PING_PERIOD_MS;
     ping.data_size = 8;
     esp_ping_callbacks_t callbacks = {0};
     if (esp_ping_new_session(&ping, &callbacks, &s_ping) == ESP_OK) {
@@ -635,11 +638,6 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     esp_wifi_set_storage(WIFI_STORAGE_RAM);   /* credentials never reach flash */
     esp_wifi_set_mode(WIFI_MODE_STA);
-    /* Refuse the 802.11b rates. On a weak link an access point falls back to
-     * them, and those frames have no OFDM training field, so they carry no
-     * CSI: the board stays on the network but senses nothing. Without them the
-     * slowest rate left is 6 Mbit/s OFDM, which costs some range. */
-    esp_wifi_config_11b_rate(WIFI_IF_STA, true);
     ESP_ERROR_CHECK(esp_wifi_start());
 #if CONFIG_SOC_WIFI_HE_SUPPORT
     /* See start_csi(): only 802.11g frames yield the legacy training field. */
@@ -658,7 +656,7 @@ void app_main(void)
     xTaskCreate(udp_task, "udp", 4096, NULL, 4, NULL);
     motion_start();
 
-    printf("RS,INFO,ravenscope-csi 5 ready\n");
+    printf("RS,INFO,ravenscope-csi 6 ready\n");
 
     /* A saved network means the board may be running with no host on USB:
      * join it without being asked. */

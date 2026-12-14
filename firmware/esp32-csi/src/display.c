@@ -77,7 +77,7 @@
 static uint8_t s_bar_bin[N_BARS];
 
 static spi_device_handle_t s_spi;
-static uint16_t *s_buf;          /* DMA-capable scratch, big-endian RGB565 */
+static uint16_t *s_buf;          /* DMA-capable scratch, RGB565 in wire() order */
 static size_t s_buf_px;
 
 static SemaphoreHandle_t s_status_lock;
@@ -134,9 +134,14 @@ static void lcd_window(int x, int y, int w, int h)
     lcd_cmd(0x2c);
 }
 
+/* A pixel in the byte order the panel reads it in. */
 static inline uint16_t wire(uint16_t color)
 {
-    return (uint16_t)(color >> 8 | color << 8);   /* panel wants high byte first */
+#if LCD_LOW_BYTE_FIRST
+    return color;
+#else
+    return (uint16_t)(color >> 8 | color << 8);   /* high byte first */
+#endif
 }
 
 static void lcd_blit(int x, int y, int w, int h)

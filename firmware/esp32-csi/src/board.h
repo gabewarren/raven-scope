@@ -21,6 +21,9 @@
 #define LCD_H 172
 #define LCD_X_OFFSET 0
 #define LCD_Y_OFFSET 34
+/* This panel's start-up sequence (0xb0 = 0x00, 0xe8) makes it read each
+ * 16-bit pixel low byte first. */
+#define LCD_LOW_BYTE_FIRST 1
 #else
 /* ESP32-2432S028 "Cheap Yellow Display": ILI9341, 320x240 landscape, on the
  * HSPI pins. The host is on UART0 behind a CH340. Harmless on a bare ESP32:
@@ -37,4 +40,5 @@
 #define LCD_H 240
 #define LCD_X_OFFSET 0
 #define LCD_Y_OFFSET 0
+#define LCD_LOW_BYTE_FIRST 0
 #endif
