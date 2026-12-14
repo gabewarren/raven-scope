@@ -601,6 +601,11 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     esp_wifi_set_storage(WIFI_STORAGE_RAM);   /* credentials never reach flash */
     esp_wifi_set_mode(WIFI_MODE_STA);
+    /* Refuse the 802.11b rates. On a weak link an access point falls back to
+     * them, and those frames have no OFDM training field, so they carry no
+     * CSI: the board stays on the network but senses nothing. Without them the
+     * slowest rate left is 6 Mbit/s OFDM, which costs some range. */
+    esp_wifi_config_11b_rate(WIFI_IF_STA, true);
     ESP_ERROR_CHECK(esp_wifi_start());
     /* 20 MHz keeps every CSI record at 64 subcarriers; no power save so the
      * radio is always listening. */
@@ -615,7 +620,7 @@ void app_main(void)
     xTaskCreate(udp_task, "udp", 4096, NULL, 4, NULL);
     motion_start();
 
-    printf("RS,INFO,ravenscope-csi 4 ready\n");
+    printf("RS,INFO,ravenscope-csi 5 ready\n");
 
     /* A saved network means the board may be running with no host on USB:
      * join it without being asked. */
